@@ -22,6 +22,27 @@ function init(c){
  fields("kidsForm",{child1id:mapped[0]?.[0]||"",child1name:mapped[0]?.[1]||"",child2id:mapped[1]?.[0]||"",child2name:mapped[1]?.[1]||""});didFill=true;
 }
 function list(id,entries,empty){const el=$(id);el.replaceChildren();for(const s of (entries.length?entries:[empty])){let li=document.createElement("li");li.textContent=s;el.appendChild(li);}}
+// Only canonical public images (or the official artwork detail fallback).
+function artworkLink(item){
+ const image=item.image_url;
+ if(typeof image==="string"&&/^https:\/\/www\.artic\.edu\/iiif\/2\/[0-9a-f-]{32,36}\/full\/843,\/0\/default\.jpg$/.test(image))return image;
+ const source=item.source_url;
+ if(typeof source==="string"&&/^https:\/\/www\.artic\.edu\/artworks\/[0-9]+$/.test(source))return source;
+ return null;
+}
+function listArtworks(items,slots){
+ const el=$("artworks");el.replaceChildren();
+ if(!items.length){list("artworks",[],"아직 선정된 작품이 없습니다.");return;}
+ for(const [i,item] of items.entries()){
+  const li=document.createElement("li");
+  const href=artworkLink(item);
+  const title=document.createElement(href?"a":"strong");
+  title.className="artwork-title";title.textContent=item.title||"제목 없음";
+  if(href){title.href=href;title.target="_blank";title.rel="noopener noreferrer";title.referrerPolicy="no-referrer";title.title="시카고 미술관 원본 보기";}
+  li.append(document.createTextNode(time(slots?.[i])+"　"),title,document.createTextNode(" · "+(item.artist||"")+(item.reason?" — "+item.reason:"")));
+  el.appendChild(li);
+ }
+}
 function paint(){
  const c=state.settings;
  $("previewMode").textContent=modeName[state.published_mode]||"화면 준비 중";
@@ -34,7 +55,7 @@ function paint(){
  $("dayLabel").textContent=(["토","일"].includes(new Intl.DateTimeFormat("ko-KR",{weekday:"short",timeZone:"Asia/Seoul"}).format(new Date(state.now)))?"주말":"평일")+" · 한국 시간";
  $("timelineLabels").replaceChildren(...[c.schedule.morning,state.art_start,state.art_end,c.schedule.quiet].map(v=>{let s=document.createElement("span");s.textContent=v;return s;}));
  if(state.published_at&&oldPreview!==state.published_at){oldPreview=state.published_at;$("preview").src="api/preview.png?t="+encodeURIComponent(oldPreview);}
- list("artworks",state.artwork.map((x,i)=>time(state.slot_times?.[i])+"　"+x.title+" · "+(x.artist||"")+(x.reason?" — "+x.reason:"")),"아직 선정된 작품이 없습니다.");
+ listArtworks(state.artwork,state.slot_times);
  const wordsMode=c.words_provider==="cloudflare"?"Cloudflare":"GPT";
  const artMode=c.art_provider==="cloudflare"?"Cloudflare":"GPT";
  const p=state.curation||{};

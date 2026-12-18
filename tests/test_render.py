@@ -49,7 +49,7 @@ class FrameTests(unittest.TestCase):
         encoded = Image.open(io.BytesIO(render_info(data, {}, now)))
         self.assertEqual(encoded.mode,"RGB")
 
-    def test_info_glyphs_are_binary_and_opt_in_only(self):
+    def test_glyphs_are_binary_and_used_for_both_modes(self):
         from render import _info_glyph_mask, _label
         mask, _, _ = _info_glyph_mask("알림장 Quiet", 13, False, "lt")
         self.assertEqual(set(mask.getdata()), {0, 255})
@@ -63,8 +63,19 @@ class FrameTests(unittest.TestCase):
         with patch("render._info_glyph_mask", wraps=_info_glyph_mask) as rasterize:
             render_info({}, {}, now)
             self.assertGreater(rasterize.call_count, 0)
-        with patch("render._info_glyph_mask", side_effect=AssertionError("Info-only renderer used for art")):
+        from render import _art_outline_mask, _frame_art, _quantized
+        outline, _, _ = _art_outline_mask("그림 Quiet", 14, "lt")
+        self.assertEqual(set(outline.get_flattened_data()), {0, 255})
+        with patch("render._info_glyph_mask", wraps=_info_glyph_mask) as fill, patch("render._art_outline_mask", wraps=_art_outline_mask) as edge:
             render_art(painting(), {"title":"명화 제목", "description_ko":"그림 이야기"}, {})
+            self.assertGreater(fill.call_count, 0)
+            self.assertEqual(fill.call_count, edge.call_count)
+        # Without any captions neither palette conversion nor the artwork changes.
+        raw = painting()
+        source = Image.open(io.BytesIO(raw)).convert("RGB")
+        plate = _quantized(_frame_art(source, None), True)
+        self.assertEqual(read_png(render_art(raw, {}, {})).tobytes(), plate.tobytes())
+        with patch("render._info_glyph_mask", side_effect=AssertionError("Invalid art draw should not use caption mask")):
             render_art(None, {}, {})
 
     def test_art_caption_styles_and_native_palette(self):

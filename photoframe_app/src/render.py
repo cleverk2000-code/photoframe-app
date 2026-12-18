@@ -493,6 +493,21 @@ def _safe_text_group(group, kind, item, size, crop_region, opaque):
     return left if _text_side(bounds(left),bounds(group),boxes,rec)=="left" else group
 
 
+def _art_outline_mask(text, size, anchor):
+    """Render the existing two-pixel black outline on the same 4x glyph grid."""
+    scale = 4
+    stroke = 2 * scale
+    font = _font(size * scale, True)
+    left, top, right, bottom = font.getbbox(text, anchor=anchor, stroke_width=stroke)
+    l, t = left // scale - 2, top // scale - 2
+    r, b = (right + scale - 1) // scale + 2, (bottom + scale - 1) // scale + 2
+    mask = Image.new("L", ((r-l)*scale, (b-t)*scale))
+    ImageDraw.Draw(mask).text((-l*scale, -t*scale), text, font=font, fill=255,
+                              anchor=anchor, stroke_width=stroke, stroke_fill=255)
+    mask = mask.resize((r-l, b-t), Image.Resampling.BOX)
+    return mask.point(lambda v: 255 if v >= 112 else 0), l, t
+
+
 def render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:
     """Fit a painting, apply optional six-color dithering, then add crisp labels."""
     plate = Image.new("RGB", SIZE, WHITE)
@@ -566,10 +581,11 @@ def render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:
                 min(799, max(p[2] for p in b)+8), min(479, max(p[3] for p in b)+7)),
                 radius=5, fill=WHITE)
         for x,y,s,sz,a in group:
-            kwargs = dict(font=_font(sz, True), anchor=a, fill=255)
-            fd.text((x,y), s, **kwargs)
+            mask, left, top = _info_glyph_mask(s, sz, True, a)
+            fills.paste(255, (x+left,y+top), mask)
             if not opaque:
-                od.text((x,y), s, stroke_width=2, stroke_fill=255, **kwargs)
+                mask, left, top = _art_outline_mask(s, sz, a)
+                outlines.paste(255, (x+left,y+top), mask)
     threshold = lambda v: 255 if v >= 105 else 0
     if not opaque:
         plate.paste(BLACK, (0,0,*SIZE), outlines.point(threshold))

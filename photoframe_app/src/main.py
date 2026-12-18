@@ -204,7 +204,12 @@ class App:
                 else:
                     payload["status_errors"]["art_select"]="selection_empty"
             for key in ("artwork","candidates"):
+                source_rows=payload[key]
                 payload[key]=[{k:i.get(k) for k in ("id","title","artist","year","description_ko","description_en","reason","source_url","subject_box","title_side","caption_side","protected_boxes") if k in i} for i in payload[key]]
+                for row,item in zip(payload[key],source_rows):
+                    image_url=item.get("image_url")
+                    if isinstance(image_url,str) and re.fullmatch(r"https://www\.artic\.edu/iiif/2/[0-9a-f-]{32,36}/full/843,/0/default\.jpg",image_url):
+                        row["image_url"]=image_url
             return payload
 
     def queue(self,job):
