@@ -26,14 +26,65 @@ jobs:
       - run: docker build --pull -t photoframe-ha:ci-${{ github.sha }} photoframe_app
       - name: Smoke-test app image and private panel
         run: |
-          docker run -d --name photoframe-smoke -e PHOTOFRAME_DEV=1 -p 127.0.0.1:8100:8100 photoframe-ha:ci-${{ github.sha }}
+          docker run -d --name photoframe-smoke --network none -e PHOTOFRAME_DEV=1 photoframe-ha:ci-${{ github.sha }}
           trap 'docker logs photoframe-smoke; docker rm -f photoframe-smoke' EXIT
-          for i in $(seq 1 20); do
-            if docker exec photoframe-smoke test -s /data/panel.png; then break; fi
-            sleep 2
-          done
-          docker exec photoframe-smoke python -c 'from PIL import Image; import urllib.request; assert Image.open("/data/panel.png").size==(800,480); assert urllib.request.urlopen("http://127.0.0.1:8099/api/state").status==200'
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8100/panel/not-a-key/screen.png)" = 404
+          docker exec -i photoframe-smoke python - <<'PY'
+          import io, json, re, time
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+          from PIL import Image
+
+          admin = "http://127.0.0.1:8099"
+          panel = "http://127.0.0.1:8100"
+          def state():
+              with urlopen(admin + "/api/state", timeout=3) as res:
+                  return json.load(res)
+          def force_info(current):
+              req = Request(admin + "/api/mode", method="POST", data=b'{"mode":"info"}',
+                            headers={"Content-Type":"application/json",
+                                     "X-PhotoFrame-Request": current["session"]})
+              with urlopen(req, timeout=3) as res:
+                  assert res.status == 200 and json.load(res) == {"ok": True}
+
+          deadline = time.monotonic() + 45
+          while time.monotonic() < deadline:
+              try:
+                  current = state()
+              except URLError:
+                  time.sleep(0.5)
+                  continue
+              break
+          else:
+              raise AssertionError("App status endpoint did not start")
+
+          # Do not depend on the runner's clock, art cache, network, or HA.
+          force_info(current)
+          deadline = time.monotonic() + 45
+          while time.monotonic() < deadline:
+              current = state()
+              if current["mode"] != "info":
+                  force_info(current)  # Manual override can expire at a schedule boundary.
+              elif current["published_mode"] == "info":
+                  break
+              time.sleep(0.5)
+          else:
+              raise AssertionError("Synthetic information panel did not render")
+
+          keyed_path = current["panel_path"]
+          assert re.fullmatch(r"/panel/[A-Za-z0-9_-]{20,128}", keyed_path)
+          for endpoint in (admin + "/api/preview.png", panel + keyed_path + "/screen.png"):
+              with urlopen(endpoint, timeout=3) as res:
+                  assert res.status == 200 and res.headers.get_content_type() == "image/png"
+                  with Image.open(io.BytesIO(res.read())) as png:
+                      assert png.format == "PNG" and png.size == (800, 480)
+                      png.verify()
+          try:
+              urlopen(panel + "/panel/not-a-key/screen.png", timeout=3)
+          except HTTPError as exc:
+              assert exc.code == 404
+          else:
+              raise AssertionError("Invalid panel key was not denied")
+          PY
       - name: Pack HA local app
         run: git archive --format=zip --output=PhotoFrame-HA-local-app.zip HEAD photoframe_app
       - uses: actions/upload-artifact@v4
