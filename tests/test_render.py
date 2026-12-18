@@ -1,0 +1,126 @@
+import io
+import sys
+import unittest
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from unittest.mock import patch
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "photoframe_app/src"))
+from render import INFO_PALETTE, E1002_BLUE, E1002_GREEN, E1002_RED, E1002_YELLOW, BLACK, PALETTE, RED, SIZE, WHITE, render_art, render_info, native_art_png
+
+
+def read_png(blob):
+    im = Image.open(io.BytesIO(blob))
+    assert im.format == "PNG"
+    return im.convert("RGB")
+
+
+def painting():
+    im = Image.new("RGB", (100, 180), (121, 141, 161))
+    out = io.BytesIO()
+    im.save(out, format="PNG")
+    return out.getvalue()
+
+
+class FrameTests(unittest.TestCase):
+    def test_info_accepts_full_and_missing_data(self):
+        now = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+        blank = read_png(render_info({}, {}, now))
+        data = {"words": [{"word": "wonder", "definition": "To think about something you want to know."}],
+                "weather": {"am": {"condition": "sunny", "temp": -5, "rain": 5},
+                            "pm": {"condition": "rainy", "temp": 4},
+                            "days": [{"high": 4, "low": -5, "condition": "cloudy"}] * 7},
+                "children": [{"name": "첫째", "supply": "준비물", "due": "오늘", "report": "알림장", "notice": "공지"},
+                             {"name": "둘째", "supply": "준비물", "report": "알림장", "notice": "공지"}]}
+        panel = read_png(render_info(data, {}, now))
+        self.assertEqual(blank.size, SIZE)
+        self.assertEqual(panel.size, SIZE)
+        self.assertNotEqual(panel.tobytes(), blank.tobytes())
+        self.assertEqual(set(c for _,c in panel.getcolors(8)), set(INFO_PALETTE))
+        self.assertEqual(panel.getpixel((30,44)), E1002_BLUE)
+        self.assertEqual(panel.getpixel((499,44)), E1002_YELLOW)
+        self.assertEqual(panel.getpixel((30,219)), E1002_GREEN)
+        self.assertEqual(panel.getpixel((499,219)), E1002_RED)
+        for chip in (E1002_RED,E1002_YELLOW,E1002_BLUE,E1002_GREEN):
+            self.assertGreaterEqual(dict((color,n) for n,color in panel.getcolors(8))[chip],450)
+        encoded = Image.open(io.BytesIO(render_info(data, {}, now)))
+        self.assertEqual(encoded.mode,"RGB")
+
+    def test_art_caption_styles_and_native_palette(self):
+        item = {"title": "명화 제목", "artist": "작가", "year": "1700", "description_ko": "아이를 위한 그림 이야기입니다.",
+                "description_en": "A little story about the artist and the painting."}
+        source = painting()
+        default = read_png(render_art(source, item, {"dither": False}))
+        opaque = read_png(render_art(source, item, {"dither": False, "art_style": "black_on_white",
+                                                    "title_size": 48, "description_size": 28}))
+        colored = read_png(render_art(source, item, {"dither": True}))
+        self.assertEqual(default.size, SIZE)
+        self.assertLessEqual({c for _, c in colored.getcolors(8)}, set(PALETTE))
+        self.assertNotEqual(colored.tobytes(), default.tobytes())
+        self.assertEqual(default.getpixel((25, 200)), opaque.getpixel((25, 200)))
+        self.assertIn(WHITE, {c for _, c in default.crop((500, 400, 800, 480)).getcolors(8)})
+        self.assertIn(BLACK, {c for _, c in default.crop((500, 0, 800, 100)).getcolors(8)})
+        self.assertGreater(sum(count for count, color in opaque.getcolors(8) if color == WHITE),
+                           sum(count for count, color in default.getcolors(8) if color == WHITE))
+
+    def test_art_crop_follows_subject_in_portrait_and_panorama(self):
+        for size, points, subject in (
+            ((200, 400), (50, 20, 149, 59), [.25, .05, .75, .15]),
+            ((400, 100), (20, 25, 59, 74), [.05, .25, .15, .75]),
+        ):
+            with self.subTest(size=size):
+                im = Image.new("RGB", size, BLACK)
+                ImageDraw.Draw(im).rectangle(points, fill=RED)
+                out = io.BytesIO()
+                im.save(out, format="PNG")
+                def render(region):
+                    return read_png(render_art(out.getvalue(), {"subject_box": region}, {"dither": False}))
+                center = render(None)
+                malformed = render([0, float("nan"), 1, 1])
+                moved = render(subject)
+                disabled = read_png(render_art(out.getvalue(), {"subject_box": subject},
+                                               {"dither": False, "ai_crop": False}))
+                self.assertEqual(center.tobytes(), disabled.tobytes())
+                self.assertEqual(center.tobytes(), malformed.tobytes())
+                original_red=sum(n for n, color in center.getcolors(8) if color == RED)
+                self.assertGreater(original_red,0)
+                self.assertEqual(center.getpixel((0,0)),WHITE)
+                self.assertLess(original_red,sum(n for n, color in moved.getcolors(8) if color == RED))
+                self.assertGreater(sum(n for n, color in moved.getcolors(8) if color == RED), 30000)
+                self.assertEqual(moved.size, SIZE)
+
+    def test_art_keeps_full_subject_when_crop_cannot_fit(self):
+        image = read_png(render_art(painting(), {"subject_box": [.2, .1, .8, .9]}, {"dither": False}))
+        self.assertEqual(image.getpixel((0, 0)), WHITE)
+        self.assertNotEqual(image.getpixel((400, 240)), WHITE)
+
+    def test_art_wire_colors_map_without_changing_dither_placement(self):
+        original = render_art(painting(), {"title":"작품"}, {"dither":True})
+        wire = native_art_png(original)
+        preview = read_png(original)
+        target = read_png(wire)
+        swap = dict(zip(PALETTE,INFO_PALETTE))
+        self.assertEqual(set(target.get_flattened_data()), {swap[c] for c in preview.get_flattened_data()})
+        self.assertEqual(list(target.get_flattened_data()),[swap[c] for c in preview.get_flattened_data()])
+        self.assertEqual(native_art_png(wire),wire)
+
+    def test_weather_header_uses_literal_tomorrow_korean_label(self):
+        from render import _label
+        for h, expected in ((21,"오늘 날씨"),(22,"※내일날씨"),(23,"※내일날씨"),(0,"오늘 날씨")):
+            now=datetime(2026,12,16,h,tzinfo=ZoneInfo("Asia/Seoul"))
+            with patch("render._label",wraps=_label) as label:
+                render_info({}, {}, now)
+                strings=[call.args[3] for call in label.call_args_list]
+            self.assertIn(expected,strings)
+            self.assertNotIn("※내일날씨" if h in (0,21) else "오늘 날씨",strings)
+
+    def test_bad_art_is_safe(self):
+        for absent in (None, b"invalid image"):
+            self.assertEqual(read_png(render_art(absent, {}, {})).size, SIZE)
+
+
+if __name__ == "__main__":
+    unittest.main()

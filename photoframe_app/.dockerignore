@@ -1,0 +1,16 @@
+**/__pycache__
+**/*.pyc
+.git
+
+.env*
+*.pem
+*.key
+*.p12
+**/settings.json
+**/cloud.json
+**/state.json
+**/panel-key.json
+**/kids-approved.json
+**/content.json
+**/curation.json
+**/seeed.json

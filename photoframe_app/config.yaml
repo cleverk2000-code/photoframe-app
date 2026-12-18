@@ -1,0 +1,26 @@
+name: PhotoFrame
+slug: photoframe
+description: Private Home Assistant dashboard and artwork for the stock reTerminal E1002.
+version: "0.1.12"
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: manual
+init: false
+ingress: true
+ingress_port: 8099
+ingress_stream: false
+panel_icon: mdi:image-frame
+homeassistant_api: true
+map:
+  - type: media
+    read_only: true
+  - type: share
+    read_only: true
+ports:
+  "8100/tcp": null
+ports_description:
+  "8100/tcp": Token-protected read-only frame page for the local panel
+options: {}
+schema: {}

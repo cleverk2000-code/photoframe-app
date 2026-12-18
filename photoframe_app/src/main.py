@@ -1,0 +1,714 @@
+"""HA ingress administration, scheduled frame generation, and token-scoped read-only panel."""
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import copy,hmac,json,logging,os,re,secrets,threading,time
+from urllib.parse import urlsplit,parse_qs
+
+from control import DEFAULT,DEFAULT_TIMES,to_time,at,daily,programmed,next_transition,slot_index,slots_today,parse_ts,sync_plan,validate_schedule,weather_display,DAILY_WORD_COUNT
+from render import render_art,render_info,native_art_png
+from sources import Sources,merge_weather,weather_for_day
+from seeed import Seeed
+from chicago import CATALOG
+from curation import import_bundle
+from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
+from kids_review import checked_summaries, local_label, review
+
+LOG=logging.getLogger("photoframe")
+HERE=Path(__file__).parent
+DATA=Path(os.environ.get("PHOTOFRAME_DATA_DIR","/data"))
+ADMINTOKEN=secrets.token_urlsafe(24)
+NO_BODY_LIMIT=32768
+INFO_COLOR_PROFILE=3
+KR_HOLIDAY_ENTITY='calendar.daehanmingug'
+KST=ZoneInfo('Asia/Seoul')
+WEATHER_METRICS_PROFILE=1
+DEMO_ART={"title":"첫걸음","artist":"빈센트 반 고흐","year":"1890","description_ko":"아이의 첫걸음을 두 팔을 벌려 기다려요.","description_en":"A child takes a first step toward open arms.","source_url":"https://www.metmuseum.org/art/collection/search/436526"}
+ENTITY=r"^[a-z][a-z0-9_]*\.[a-z0-9_]+$"
+
+def load(path,default):
+    try:return json.loads(path.read_text())
+    except (OSError,ValueError):return copy.deepcopy(default)
+
+def persist(p,value):
+    fd=os.open(str(p)+".tmp",os.O_CREAT|os.O_WRONLY|os.O_TRUNC,0o600)
+    with os.fdopen(fd,"w") as out:json.dump(value,out,ensure_ascii=False)
+    os.replace(str(p)+".tmp",p)
+
+def safe_error(ex):
+    return type(ex).__name__
+
+class App:
+    def __init__(self,path=DATA,source=None):
+        self.path=Path(path);self.path.mkdir(parents=True,exist_ok=True)
+        self.lock=threading.RLock();self.condition=threading.Event()
+        self.source=source or Sources(self.path)
+        self.seeed=Seeed(self.path)
+        self.cfg=copy.deepcopy(DEFAULT);self.cfg.update(load(self.path/"settings.json",{}))
+        self.cloud=dict(account_id=self.cfg.pop("cloud_account",""),token=self.cfg.pop("cloud_token",""),model=self.cfg.pop("cloud_model",DEFAULT["cloud_model"]))
+        self.cloud.update(load(self.path/"cloud.json",{}))
+        self.state=load(self.path/"state.json",{})
+        self.panel_key=load(self.path/"panel-key.json",None) or secrets.token_urlsafe(32)
+        persist(self.path/"panel-key.json",self.panel_key)
+        self._digest_secret=hmac.digest(self.panel_key.encode("ascii"),b"PhotoFrame private digest version 1","sha256")
+        self._kids_submit_key=None
+        self.kids_approved=load(self.path/"kids-approved.json",{})
+        self.cache=load(self.path/"content.json",{})
+        self.curation=load(self.path/"curation.json",{})
+        if self.cache.get("kids_privacy_profile")!=1:
+            self.cache.pop("children",None)
+            self.cache.pop("kid_check",None)
+            self.cache["kids_privacy_profile"]=1
+        if self.cache.get("weather_metrics_profile")!=WEATHER_METRICS_PROFILE:
+            self.cache.pop("weather_check",None)
+            self.cache.pop("weather_fetched_day",None)
+            self.cache["weather_metrics_profile"]=WEATHER_METRICS_PROFILE
+        stored_words=self.cache.get("words") or []
+        if 0<len(stored_words)!=DAILY_WORD_COUNT:
+            self.cache.pop("word_attempt",None)
+        self.pending=set();self.frames={};self.frame_errors={};self.work_running=False
+
+    def local_now(self):
+        return datetime.now(ZoneInfo(self.cfg["timezone"]))
+
+    def desired(self,n=None):
+        now=n or self.local_now()
+        mode,quiet=programmed(now,self.cfg["schedule"])
+        ov=self.state.get("override",{})
+        expiry=parse_ts(ov.get("until"))
+        if expiry and expiry>now and ov.get("mode") in ("art","info"):return ov["mode"]
+        if quiet:return self.state.get("published_mode") or mode
+        return mode
+
+    def mode_change(self,mode):
+        with self.lock:
+            n=self.local_now()
+            if mode=="auto":self.state.pop("override",None)
+            elif mode in ("art","info"):self.state["override"]={"mode":mode,"until":next_transition(n,self.cfg["schedule"]).isoformat()}
+            else:raise ValueError("모드가 올바르지 않습니다.")
+            persist(self.path/"state.json",self.state);self.condition.set()
+
+    def config_save(self,payload):
+        with self.lock:
+            c=copy.deepcopy(self.cfg); cloud=dict(self.cloud)
+            bools=("dither","ai_crop","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
+            for k in bools:
+                if k in payload:
+                    if not isinstance(payload[k],bool):raise ValueError("켜기/끄기 값이 잘못되었습니다.")
+                    c[k]=payload[k]
+            for k in ("words_provider","art_provider"):
+                if k in payload:
+                    if payload[k] not in ("gpt","cloudflare"):raise ValueError("추천 모델을 확인하세요.")
+                    c[k]=payload[k]
+            if "kids_summary_provider" in payload:
+                if payload["kids_summary_provider"] not in ("gpt","local"):raise ValueError("키즈노트 요약 방식을 확인하세요.")
+                c["kids_summary_provider"]=payload["kids_summary_provider"]
+            if "schedule" in payload:
+                c["schedule"]={k:str(payload["schedule"].get(k,c["schedule"][k])) for k in DEFAULT_TIMES}
+                validate_schedule(c["schedule"])
+            for k,lo,hi in (("age",3,18),("title_size",14,34),("description_size",10,19),("sync_window",1,60)):
+                if k in payload:
+                    v=int(payload[k])
+                    if v<lo or v>hi:raise ValueError("숫자가 설정 가능한 범위를 벗어났습니다.")
+                    c[k]=v
+            if "sr" in payload:
+                v=float(payload["sr"])
+                if not 0<=v<=15:raise ValueError("SR 점수를 확인하세요.")
+                c["sr"]=round(v,1)
+            if "art_style" in payload:
+                c["art_style"]=payload["art_style"]
+                if c["art_style"] not in ("white_outline","black_on_white"):raise ValueError("해설 스타일을 확인하세요.")
+            if "sync_time" in payload:
+                to_time(payload["sync_time"]);c["sync_time"]=payload["sync_time"]
+            for k,prefix in (("sync_button","button."),("sync_sensor","sensor."),("weather_entity","weather.")):
+                if k in payload:
+                    v=str(payload[k]).strip()
+                    if v and (not re.fullmatch(ENTITY,v) or not v.startswith(prefix)):raise ValueError("HA 엔티티 ID를 확인하세요.")
+                    c[k]=v
+            if c["sync_enabled"] and not(c["sync_button"] and c["sync_sensor"]):raise ValueError("동기화 버튼 및 백업 상태 센서를 모두 입력하세요.")
+            if "archive" in payload:
+                arch=Path(str(payload["archive"])).resolve()
+                if not arch.is_relative_to(Path("/media")) and not arch.is_relative_to(Path("/share")):raise ValueError("보관함은 /media 또는 /share 아래에서 선택하세요.")
+                c["archive"]=str(arch)
+            if "child_map" in payload:
+                v=payload["child_map"]
+                if not isinstance(v,dict) or len(v)>8 or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}",i) and isinstance(n,str) and 1<=len(n.strip())<=24 for i,n in v.items()):
+                    raise ValueError("아이 ID와 표시 이름을 확인하세요.")
+                c["child_map"]={i:n.strip() for i,n in v.items()}
+            if "cloud_account" in payload:
+                aid=str(payload["cloud_account"]).strip()
+                if aid and not re.fullmatch(r"[a-fA-F0-9]{32}",aid):raise ValueError("Cloudflare Account ID는 32자리입니다.")
+                cloud["account_id"]=aid
+            if "cloud_token" in payload:
+                token=str(payload["cloud_token"]).strip()
+                if token and not re.fullmatch("[A-Za-z0-9_.-]{10,200}",token):raise ValueError("API Token 형식을 확인하세요.")
+                if token:cloud["token"]=token
+            if payload.get("forget_token") is True:cloud["token"]=""
+            if c["cloud_kids"] and not payload.get("cloud_kids_consent") and not self.cfg["cloud_kids"]:
+                raise ValueError("일반 알림장 내용의 외부 전송 설정을 확인하세요.")
+            if (c["age"],c["sr"])!=(self.cfg["age"],self.cfg["sr"]):
+                self.cache.pop("word_day",None)
+            if (c["archive"],c["child_map"],c["kids_summary_provider"])!=(self.cfg["archive"],self.cfg["child_map"],self.cfg["kids_summary_provider"]):
+                self.cache.pop("kid_check",None)
+            if (c["weather_entity"],c["weather_public_seoul"])!=(self.cfg["weather_entity"],self.cfg["weather_public_seoul"]):
+                for key in ("weather_check","weather_forecast","weather"):self.cache.pop(key,None)
+            self.cfg=c;self.cloud=cloud
+            persist(self.path/"settings.json",c);persist(self.path/"cloud.json",cloud)
+            self.condition.set()
+
+    def snapshot(self):
+        with self.lock:
+            now=self.local_now(); programmed_mode,quiet=programmed(now,self.cfg["schedule"]);desired=self.desired(now)
+            _,a,b,_=daily(now,self.cfg["schedule"]);ov=self.state.get("override",{})
+            expiry=parse_ts(ov.get("until"))
+            safe=copy.deepcopy(self.cfg)
+            safe.update(cloud_account=self.cloud["account_id"],token_set=bool(self.cloud["token"]))
+            payload={"settings":safe,"session":ADMINTOKEN,"mode":desired,
+                "scheduled_mode":programmed_mode,"quiet":quiet,"manual":bool(expiry and expiry>now),
+                "published_mode":self.state.get("published_mode"),"published_at":self.state.get("published_at"),
+                "next_transition":next_transition(now,self.cfg["schedule"]).isoformat(),"now":now.isoformat(),
+                "art_start":a.strftime("%H:%M"),"art_end":b.strftime("%H:%M"),"slot_times":[s.isoformat() for s in slots_today(now,self.cfg["schedule"])],
+                "artwork":self.cache.get("artworks",[]),"candidates":self.cache.get("candidates",[]),
+                "words":self.cache.get("words",[])[:DAILY_WORD_COUNT],"working":self.work_running,
+                "sync":self.state.get("sync",{}),"status_errors":dict(self.frame_errors),
+                "seeed":self.seeed.status(),"panel_path":f"/panel/{self.panel_key}"}
+            # Report source availability without exporting the underlying note text.
+            children = self.cache.get("children") or []
+            payload["frame_counts"] = {k:sum(bool(row.get(k)) for row in children[:2]) for k in ("report","notice","supply")}
+            payload["frame_counts"].update(children=len(children[:2]),weather=bool(self.cache.get("weather")))
+            payload["weather_screen"]={**self.state.get("weather_screen",{})}
+            result=self.state.get("cloud_test")
+            payload["cloud_test"]=result if result in ("success","failed") else "not_run"
+            payload["cloud_test_at"]=self.state.get("cloud_test_at")
+            payload["cloud_test_details"]={**self.state.get("cloud_test_details",{})}
+            payload["art_day"]=self.cache.get("art_day")
+            policy=self.curation_policy(now)
+            payload.update(curation=policy["stage"],curated_once=policy["once"],
+                           holidays=policy["holidays"])
+            payload["info_profile"]=self.state.get("info_color_profile")
+            payload["kids_digest_status"]={**self.cache.get("kids_digest_status",{})}
+            payload["art_status"]={**getattr(self.source,"art_status",{})}
+            payload["art_busy"]=self.work_running or "art" in self.pending
+            if self.cache.get("art_day") and self.cache["art_day"]!=now.date().isoformat():
+                payload["artwork"],payload["candidates"]=[],[]
+            if self.cache.get("art_attempt") and not self.cache.get("artworks"):
+                offline = dict(DEMO_ART, id="436526", reason="기본 내장 작품 · 온라인 선정 대기")
+                payload["artwork"]=[offline]
+                if not payload["candidates"]:
+                    payload["candidates"]=[offline]
+                    payload["status_errors"]["art_candidates"]="catalog_empty"
+                else:
+                    payload["status_errors"]["art_select"]="selection_empty"
+            for key in ("artwork","candidates"):
+                payload[key]=[{k:i.get(k) for k in ("id","title","artist","year","description_ko","description_en","reason","source_url","subject_box") if k in i} for i in payload[key]]
+            return payload
+
+    def queue(self,job):
+        with self.lock:
+            self.pending.add(job);self.condition.set()
+
+    def providers(self):
+        return {"words":self.cfg["words_provider"],"art":self.cfg["art_provider"]}
+
+    def curation_policy(self,n=None):
+        now=(n or self.local_now()).astimezone(KST)
+        today=now.date().isoformat()
+        tomorrow=now+timedelta(days=1)
+        c=self.cfg
+        configured=bool(c["sync_enabled"] and c["sync_button"] and c["sync_sensor"])
+        def status(key):
+            value=self.curation.get(key,{})
+            fp=value.get("fingerprint")
+            result="empty"
+            if fp:
+                if fp==self.cache.get("curation_applied_"+key):result="applied"
+                elif value.get("date")!=today:result="expired"
+                elif key=="stage":result="waiting_sync" if configured else "sync_not_configured"
+                else:result="queued"
+            return {"status":result,"date":value.get("date"),"art_date":value.get("art_date"),
+                    "words":len(value.get("words",[])),"artworks":len(value.get("artworks",[])),
+                    "slots":value.get("slots",0),"activated_at":self.cache.get("curation_at_"+key) if result=="applied" else None}
+        stage=self.curation.get("stage",{})
+        prepared={k for k in ("words","artworks") if stage.get("date")==today and stage.get(k)}
+        providers=self.providers()
+        needed=[k for k in ("words","artworks") if providers["art" if k=="artworks" else k]=="gpt" and k not in prepared]
+        holidays=self.cache.get("holiday_dates",[])
+        month=today[:7]
+        return {"session":ADMINTOKEN,"date":today,"art_date":tomorrow.date().isoformat(),
+                "age":c["age"],"sr":c["sr"],"providers":providers,
+                "request":{"due":now.hour>=17 and bool(needed),
+                           "needed":needed,"prepared":sorted(prepared)},
+                "slots":len(slots_today(tomorrow,c["schedule"])),"candidate_ids":sorted(CATALOG),
+                "sync":{"configured":configured,"status":self.state.get("sync",{}).get("status")},
+                "stage":status("stage"),"once":status("once"),
+                "holidays":{"source":KR_HOLIDAY_ENTITY,
+                            "month":month,"ready":self.cache.get("holiday_month")==month,
+                            "count":len(holidays) if self.cache.get("holiday_month")==month else 0,
+                            "christmas":month+"-25" in holidays if month.endswith("-12") else False}}
+
+    def save_curation(self,payload,stage):
+        with self.lock:
+            n=self.local_now().astimezone(KST)
+            target=n+timedelta(days=1) if stage else n
+            key="stage" if stage else "once"
+            row=import_bundle(payload,n,target,self.cfg["schedule"],stage=stage,providers=self.providers())
+            existing=self.curation.get(key,{})
+            if existing.get("fingerprint")!=row["fingerprint"]:
+                if existing.get("date")==row["date"]:
+                    raise ValueError("오늘 준비한 추천이 이미 있습니다.")
+                row["received_at"]=n.isoformat()
+                self.curation[key]=row
+                persist(self.path/"curation.json",self.curation)
+                self.pending.add("curation");self.condition.set()
+            return self.curation_policy(n)[key]
+
+    def release_curation(self,n,c,*,stage=False):
+        key="stage" if stage else "once"
+        row=self.curation.get(key,{})
+        n=n.astimezone(KST)
+        today=n.date().isoformat()
+        if row.get("date")!=today or row.get("fingerprint")==self.cache.get("curation_applied_"+key):
+            return False
+        if stage:
+            if not(c["sync_enabled"] and c["sync_button"] and c["sync_sensor"]):return False
+            state=self.state.get("sync",{})
+            sync=parse_ts(state.get("last_success_at"))
+            received=parse_ts(row.get("received_at"))
+            planned=at(n.date(),c["sync_time"],n.tzinfo)
+            span=timedelta(minutes=c["sync_window"])
+            # Require a fresh timestamp observed after staging. Finishings may
+            # arrive after the button window, but never hours/days later.
+            if (state.get("date")!=today or not sync or not received or
+                not max(planned-span,received)<=sync<=min(n,planned+span+timedelta(hours=1))):
+                return False
+        if row.get("words") and (not stage or c["words_provider"]=="gpt"):
+            words=row["words"]
+            self.cache.update(words=words,word_day=today,word_attempt=n.timestamp(),
+                curated_words_until=(n+timedelta(days=int(stage))).date().isoformat(),
+                word_history=(self.cache.get("word_history",[])+words)[-90:])
+        if row.get("artworks") and (not stage or c["art_provider"]=="gpt"):
+            if stage:
+                self.cache["curated_art_pending"]={"date":row["art_date"],"artworks":row["artworks"]}
+            else:self.publish_curated_art(row["artworks"],n,c)
+        self.cache["curation_applied_"+key]=row["fingerprint"]
+        self.cache["curation_at_"+key]=n.isoformat()
+        return True
+
+    def publish_curated_art(self,works,n,c):
+        count=len(slots_today(n,c["schedule"]))
+        picked=works[:count]
+        if len(picked)<count:
+            other={item['id']:item for item in self.cache.get("artworks",[]) if item.get("id") not in {x['id'] for x in picked}}
+            picked+=list(other.values())[:count-len(picked)]
+        if len(picked)<count:return False
+        day=n.date().isoformat()
+        self.cache.update(artworks=picked,candidates=works,art_day=day,art_slots=count,curated_art_day=day,
+                          art_attempt=n.timestamp(),art_catalog_version=1,
+                          art_history=(self.cache.get("art_history",[])+[x['id'] for x in picked])[-75:])
+        return True
+
+    def refresh_holidays(self,n):
+        month=n.strftime("%Y-%m")
+        attempts=self.cache.get("holiday_attempt",{})
+        if (attempts.get("month")==month and
+            n.timestamp()-attempts.get("at",0)<(21600 if self.cache.get("holiday_month")==month else 900)):return
+        start=n.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+        end=(start+timedelta(days=32)).replace(day=1)
+        self.cache["holiday_attempt"]={"month":month,"at":n.timestamp()}
+        ok,rows=self.guarded("holiday",lambda:self.source.holiday_dates(KR_HOLIDAY_ENTITY,start,end))
+        if ok and isinstance(rows,list):
+            self.cache.update(holiday_month=month,holiday_dates=rows[:31])
+
+    def current_kids_review(self,c,*,with_text=False):
+        if c["kids_summary_provider"]!="gpt" and not with_text:
+            return {"status":"local_only","revision":"","entries":[]}
+        status,rows=self.source.kids_latest_review(c["archive"],c["child_map"])
+        return review(self._digest_secret,status,rows,c["child_map"].values(),with_text=with_text)
+
+    def kids_status(self,r):
+        entries=r["entries"]
+        pending=sum(self.kids_approved.get(x["key"],{}).get("digest")!=x["digest"] for x in entries)
+        return {"status":r["status"],"ready":r["status"]=="ready","has_updates":bool(pending),
+                "pending_count":pending,"entry_count":len(entries),
+                "last_sync_at":self.state.get("sync",{}).get("last_success_at"),
+                "last_summary_at":self.cache.get("kids_summary_at"),
+                "panel_revision":self.cache.get("kids_panel_revision")}
+
+    def kids_submit_key(self):
+        with self.lock:
+            if self._kids_submit_key is None:self._kids_submit_key=make_private()
+            return self._kids_submit_key
+
+    def kids_metadata(self):
+        with self.lock:
+            inspected=self.current_kids_review(self.cfg)
+            return {**inspected,**self.kids_status(inspected),"session":ADMINTOKEN,
+                    "submit_key_pem":public_pem(self.kids_submit_key()),"key_scope":"process"}
+
+    def kids_export(self,data):
+        if set(data)!={"public_key_pem","challenge"}:raise ValueError("보안 요청 형식을 확인하세요.")
+        key=public_key(data["public_key_pem"])
+        with self.lock:
+            if self.cfg["kids_summary_provider"]!="gpt":raise ValueError("GPT 요약이 꺼져 있습니다.")
+            checked=self.current_kids_review(self.cfg,with_text=True)
+            status=self.kids_status(checked)
+            checked["entries"]=[row for row in checked["entries"] if self.kids_approved.get(row["key"],{}).get("digest")!=row["digest"]]
+            return seal(key,{**checked,**status},"export",data["challenge"])
+
+    def save_kids(self,data):
+        if set(data)!={"envelope"}:raise ValueError("요약은 암호화된 요청으로만 받을 수 있습니다.")
+        decoded=open_sealed(self.kids_submit_key(),data["envelope"],"submit")
+        with self.lock:
+            if self.cfg["kids_summary_provider"]!="gpt":raise ValueError("GPT 요약이 꺼져 있습니다.")
+            latest=self.current_kids_review(self.cfg)
+            accept=checked_summaries(decoded,latest)
+            if accept is None:return {"status":"stale","accepted":0}
+            current={row["key"]:row["digest"] for row in latest["entries"]}
+            keep={key:row for key,row in self.kids_approved.items() if isinstance(row,dict) and current.get(key)==row.get("digest")}
+            merged={**keep,**accept}
+            changed=merged!=self.kids_approved
+            if changed:
+                persist(self.path/"kids-approved.json",merged)
+                self.kids_approved=merged
+                self.cache["kids_summary_at"]=self.local_now().isoformat()
+                self.pending.add("kids-summary");self.condition.set()
+            return {"status":"accepted" if changed else "unchanged","accepted":len(accept),
+                    "revision":latest["revision"],"pending_count":len(current)-len(merged)}
+
+    def refresh_kids(self,n,c):
+        ok,children=self.guarded("kidsnote",lambda:self.source.kids(c["archive"],c["child_map"],{},False,private_panel=True))
+        if not ok or not isinstance(children,list) or not c["child_map"]:return False
+        local=c["kids_summary_provider"]=="local"
+        ok,inspected=self.guarded("kids_digest",lambda:self.current_kids_review(c,with_text=local))
+        if not ok or inspected["status"]=="unavailable":
+            self.cache["kids_digest_status"]={"status":"unavailable","ready":False}
+            return False
+        by_slot={row["slot"]:row for row in children}
+        accepted=0
+        for entry in inspected["entries"]:
+            target=by_slot.get(entry["child"])
+            if target is None:continue
+            approved=self.kids_approved.get(entry["key"],{})
+            if local:target[entry["kind"]]=local_label(entry)
+            elif approved.get("digest")==entry["digest"]:
+                target[entry["kind"]]=approved["summary"]
+                accepted+=1
+            else:target[entry["kind"]]="새 내용 요약 대기"
+        for child in children:child.pop("slot",None)
+        self.cache.update(children=children,kid_check=n.timestamp(),kids_panel_revision=inspected["revision"])
+        self.cache["kids_digest_status"]={**self.kids_status(inspected),"approved_shown":accepted}
+        return True
+
+    def guarded(self,name,fn):
+        try:
+            r=fn();self.frame_errors.pop(name,None);return True,r
+        except Exception as exc:
+            self.frame_errors[name]=safe_error(exc);LOG.warning("%s failed: %s",name,safe_error(exc));return False,None
+
+    def sync(self,n,c):
+        if not(c["sync_enabled"] and c["sync_sensor"] and c["sync_button"]):return
+        planned=at(n.date(),c["sync_time"],n.tzinfo)
+        if abs((n-planned).total_seconds())>max(c["sync_window"]*60,90)+7200:return
+        ok,st=self.guarded("sync_status",lambda:self.source.sync_status(c["sync_sensor"]))
+        if not ok:return
+        raw=(st or {}).get("attributes",{})
+        sync=self.state.get("sync",{})
+        if sync.get("date")!=n.date().isoformat():sync={"date":n.date().isoformat()}
+        fresh=raw.get("last_success_at") and raw.get("last_success_at")!=self.cache.get("last_sync_success")
+        if fresh:
+            self.cache["last_sync_success"]=raw["last_success_at"]
+            self.cache.pop("kid_check",None)
+        sync["last_success_at"]=raw.get("last_success_at")
+        action=sync_plan(n,c,sync,st)
+        sync["status"]=action
+        self.state["sync"]=sync
+        if action=="press":
+            # Reserve the attempt before calling HA so a restart cannot repeat it.
+            sync.update(attempts=sync.get("attempts",0)+1,attempt_at=n.isoformat(),accepted=False)
+            persist(self.path/"state.json",self.state)
+            ok,_=self.guarded("sync_button",lambda:self.source.press_sync(c["sync_button"]))
+            sync.update(accepted=ok,status="requested" if ok else "retry_wait")
+
+    def refresh_weather_view(self,n):
+        day,tomorrow=weather_display(n)
+        self.cache["weather"]={**weather_for_day(self.cache.get("weather_forecast") or {},day),"tomorrow":tomorrow}
+
+    def update_content(self,n,c,cloud,inbox):
+        day=n.date().isoformat()
+        self.sync(n,c)
+        self.release_curation(n,c,stage=True)
+        pending_art=self.cache.get("curated_art_pending") or {}
+        if pending_art.get("date","")<=day:
+            if pending_art.get("date")==day and c["art_provider"]=="gpt":
+                self.publish_curated_art(pending_art["artworks"],n,c)
+            self.cache.pop("curated_art_pending",None)
+        self.refresh_holidays(n)
+        has_cloud=bool(cloud.get("account_id") and cloud.get("token"))
+        due=lambda key,t: n.timestamp() - self.cache.get(key,0)>t
+        if c["weather_entity"]:
+            previous=self.cache.get("weather_forecast") or {}
+            incoming=None
+            if due("weather_check",3600) or self.cache.get("weather_fetched_day")!=day:
+                self.cache["weather_check"]=n.timestamp()
+                self.cache["weather_fetched_day"]=day
+                ok,value=self.guarded("weather",lambda:self.source.weather(c["weather_entity"],public_seoul=c["weather_public_seoul"]))
+                if ok:incoming=value
+            cache=merge_weather(previous,incoming,n.date())
+            self.cache["weather_forecast"]=cache
+            self.refresh_weather_view(n)
+        if c["child_map"] and (due("kid_check",1800) or "kids" in inbox or "kids-summary" in inbox):
+            self.refresh_kids(n,c)
+        word_count=len(self.cache.get("words") or [])
+        upgrade_words=0<word_count!=DAILY_WORD_COUNT
+        hold_words=self.cache.get("curated_words_until","")>=day and (c["words_provider"]=="gpt" or self.curation_policy(n)["once"]["status"]=="applied")
+        if not hold_words and (((upgrade_words or (n.hour>=7 and self.cache.get("word_day")!=day)) and due("word_attempt",3600)) or "words" in inbox):
+            self.cache["word_attempt"]=n.timestamp()
+            history=self.cache.get("word_history",[])
+            ok,words=self.guarded("words",lambda:self.source.words(c["age"],c["sr"],cloud,history,has_cloud and c["words_provider"]=="cloudflare"))
+            if ok and len(words or [])==DAILY_WORD_COUNT:
+                self.cache.update(words=words,word_day=day,word_history=(history+words)[-90:])
+        # A day's list is independent of the panel mode and the Kidsnote schedule.
+        count=len(slots_today(n,c["schedule"]))
+        needs_art=(self.cache.get("art_day")!=day or self.cache.get("art_slots")!=count)
+        initialized=self.cache.get("art_catalog_version")==1
+        if self.cache.get("curated_art_day")!=day and ("art" in inbox or (needs_art and (not initialized or due("art_attempt",1800)))):
+            self.update_art(n,c,cloud)
+
+        if "cloud_test" in inbox:self.check_cloud(cloud)
+
+    def check_cloud(self,cloud):
+        ok,details=self.guarded("cloud_test",lambda:self.source.cloud_test(cloud,details=True))
+        details=details if ok and isinstance(details,dict) else {"category":"unexpected"}
+        outcome="success" if details.get("category")=="success" else "failed"
+        with self.lock:
+            self.state.update(cloud_test=outcome,cloud_test_at=self.local_now().isoformat(),cloud_test_details=details)
+
+    def update_art(self,n,c,cloud):
+        day=n.date().isoformat()
+        count=len(slots_today(n,c["schedule"]))
+        self.cache.update(art_attempt=n.timestamp(),art_catalog_version=1)
+        ok,candidates=self.guarded("art_candidates",lambda:self.source.art_candidates(22))
+        if not ok or not candidates:
+            self.frame_errors["art_candidates"]="catalog_empty"
+            return
+        recent=self.cache.get("art_history",[])
+        use_ai=c["art_provider"]=="cloudflare" and cloud.get("account_id") and cloud.get("token")
+        if use_ai:
+            ok,items=self.guarded("art_select",lambda:self.source.cloud_art_select(candidates,count,cloud,recent,ai_crop=c["ai_crop"]))
+        else:
+            ok,items=self.guarded("art_select",lambda:self.source.art_select(candidates,count,{},recent,ai_crop=c["ai_crop"]))
+        if ok and items:
+            # Update the selected records and their inspected candidates together.
+            self.cache.update(candidates=candidates,artworks=items,art_day=day,art_slots=count,
+                art_history=(recent+[str(i["id"]) for i in items if "id" in i])[-75:])
+        else:
+            self.frame_errors["art_select"]="selection_empty"
+
+    def draw(self, n, c, *, curated=False):
+        mode=self.desired(n)
+        _,quiet=programmed(n,c["schedule"])
+        ov=parse_ts(self.state.get("override",{}).get("until"))
+        color_upgrade=mode=="info" and self.state.get("published_mode")=="info" and self.state.get("info_color_profile")!=INFO_COLOR_PROFILE
+        weather_day,show_tomorrow=weather_display(n)
+        weather_key=(weather_day.isoformat(),show_tomorrow)
+        before_weather=self.state.get("weather_screen") or {}
+        weather_boundary=mode=="info" and bool(c.get("weather_entity")) and (
+            (before_weather.get("date"),before_weather.get("tomorrow"))!=weather_key or
+            not isinstance(before_weather.get("period_metrics"),dict))
+        if quiet and not(ov and ov>n) and "panel" in self.frames and not (color_upgrade or weather_boundary or curated):
+            return
+        if mode=="info":
+            self.state["holiday_ready_on_frame"]=self.cache.get("holiday_month")==n.strftime("%Y-%m")
+            ok,png=self.guarded("render_info",lambda:render_info(self.cache,c,n))
+            if not ok:return False
+        else:
+            rows=self.cache.get("artworks",[])
+            if not rows:
+                ok,png=self.guarded("render_art",lambda:render_art((HERE/"assets/first-steps.jpg").read_bytes(),DEMO_ART,c))
+                if not ok:return
+            else:
+                item=rows[slot_index(n,c["schedule"]) % len(rows)]
+                local=self.path/"art-image.bin"
+                ident=str(item.get("id",""))+":"+str(item.get("image_url",""))
+                if ident!=self.cache.get("downloaded_art") or not local.is_file():
+                    ok,data=self.guarded("art_image",lambda:self.source.art_image(item))
+                    if ok and data:
+                        local.write_bytes(data);self.cache["downloaded_art"]=ident
+                if self.cache.get("downloaded_art")!=ident or not local.is_file():
+                    if self.state.get("published_mode")=="art" and "panel" in self.frames:return False
+                    ok,png=self.guarded("render_art",lambda:render_art((HERE/"assets/first-steps.jpg").read_bytes(),DEMO_ART,c))
+                else:
+                    ok,png=self.guarded("render_art",lambda:render_art(local.read_bytes(),item,c))
+                if not ok:return False
+        if mode=="info":
+            self.state["info_color_profile"]=INFO_COLOR_PROFILE
+            shown=self.cache.get("weather") or {}
+            is_current=shown.get("date")==weather_key[0]
+            self.state["weather_screen"]={"date":weather_key[0],"tomorrow":show_tomorrow,
+                "label":"※내일날씨" if show_tomorrow else "오늘 날씨",
+                **{k:is_current and (shown.get(k) or {}).get("temp") is not None for k in ("am","pm")},
+                **{k:is_current and shown.get(k) is not None for k in ("high","low")},
+                "days":len(shown.get("days") or []) if is_current else 0}
+            if is_current:
+                self.state["weather_screen"]["period_metrics"]={
+                    key: {"rain":period.get("rain") is not None,"humidity":period.get("humidity") is not None,
+                          "feels_like":period.get("feels_like") is not None,
+                          "feels_estimate":period.get("feels_estimate") is True,
+                          "rain_source":period.get("rain_source") if period.get("rain_source") in ("ha","open_meteo_seoul") else None}
+                    for key in ("am","pm") for period in [shown.get(key) or {}]}
+
+        if png==self.frames.get("panel"):return True
+        self.frames["panel"]=png
+        self.state.update(published_mode=mode,published_at=n.isoformat())
+        out=self.path/"panel.png.tmp";out.write_bytes(png);os.replace(out,self.path/"panel.png")
+        return True
+
+    def tick(self, boot=False):
+        with self.lock:
+            cfg=copy.deepcopy(self.cfg);cloud=dict(self.cloud);inbox=set(self.pending);self.pending.clear()
+            self.work_running=True
+        try:
+            if boot and (self.path/"panel.png").is_file():self.frames["panel"]=(self.path/"panel.png").read_bytes()
+            n=self.local_now()
+            if self.release_curation(n,cfg):
+                if "kids-summary" in inbox:self.refresh_kids(n,cfg)
+                self.refresh_holidays(n)
+                self.draw(n,cfg,curated=True)
+                return
+            if inbox=={"kids-summary"} and not boot:
+                if self.refresh_kids(n,cfg):self.draw(n,cfg,curated=True)
+                return
+            if inbox=={"cloud_test"} and not boot:
+                # Test only the fixed public prompt, with no content refresh or upload.
+                self.check_cloud(cloud)
+                return
+            if inbox=={"art"} and self.desired(n)=="info" and not boot:
+                # Explicit catalog refresh must not trigger Kidsnote, redraw or a Seeed upload.
+                if self.cache.get("curated_art_day")!=n.date().isoformat():self.update_art(n,cfg,cloud)
+                return
+            self.update_content(n,cfg,cloud,inbox)
+            keys={k:cfg.get(k) for k in ("schedule","title_size","description_size","art_style","dither","ai_crop")}
+            now=self.local_now()
+            if cfg["weather_entity"]:
+                self.refresh_weather_view(now)
+            current=self.desired(now)
+            # Rendering is intentionally coalesced into a short check cycle.
+            fingerprint=json.dumps([now.date().isoformat(),current,programmed(now,cfg["schedule"])[1],slot_index(now,cfg["schedule"]) if current=="art" else None,keys,self.cache.get("children"),self.cache.get("weather"),self.cache.get("words"),self.cache.get("holiday_dates"),self.cache.get("artworks") if current=="art" else None],sort_keys=True,default=str)
+            if fingerprint!=getattr(self,"last_fingerprint",None) or "force" in inbox:
+                if self.draw(now,cfg) is not False:self.last_fingerprint=fingerprint
+            if getattr(self,"last_fingerprint",None) == fingerprint and not self.condition.is_set() and time.monotonic() >= getattr(self,"send_after",0):
+                frame=self.frames.get("panel")
+                mode=self.state.get("published_mode")
+                if frame and mode=="art" and self.seeed.status()["enabled"]:
+                    if getattr(self,"_wire_art_original",None)!=frame:
+                        self._wire_art_png=native_art_png(frame)
+                        self._wire_art_original=frame
+                    frame=self._wire_art_png
+                self.seeed.offer(frame, mode, self.local_now())
+        finally:
+            with self.lock:
+                persist(self.path/"content.json",self.cache);persist(self.path/"state.json",self.state)
+                self.work_running=False
+
+    def loop(self):
+        first=True
+        # Allow read-only startup diagnostics. Persistent delivery preference and sent digest stay intact.
+        if self.seeed.status()["enabled"]:self.send_after=time.monotonic()+90
+        while True:
+            self.condition.clear()
+            try:self.tick(boot=first)
+            except Exception as exc:LOG.warning("worker failed: %s",safe_error(exc))
+            first=False
+            self.condition.wait(30)
+
+class Handler(BaseHTTPRequestHandler):
+    server_version="PhotoFrame"
+    def log_message(self,*args):pass  # Never log URL keys or per-request data.
+    @property
+    def app(self):return self.server.app
+    def send_bytes(self,b,kind,status=200):
+        self.send_response(status);self.send_header("Content-Type",kind);self.send_header("Content-Length",str(len(b)))
+        self.send_header("Cache-Control","no-store");self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        try:self.wfile.write(b)
+        except (BrokenPipeError,ConnectionResetError):pass
+    def obj(self,x,status=200):
+        self.send_bytes(json.dumps(x,ensure_ascii=False).encode(),"application/json; charset=UTF-8",status)
+    def reject(self,status=404):self.obj({"error":"not_found" if status==404 else "forbidden"},status)
+    def png(self):
+        data=self.app.frames.get("panel")
+        if not data:self.obj({"status":"preparing"},503);return
+        self.send_bytes(data,"image/png")
+    def from_ingress(self):
+        # HA documents 172.30.32.2 for Supervisor ingress; local test access is explicit.
+        return self.client_address[0] == "172.30.32.2" or (os.getenv("PHOTOFRAME_DEV")=="1" and self.client_address[0]=="127.0.0.1")
+    def do_GET(self):
+        path=urlsplit(self.path).path
+        if self.server.panel:
+            bits=path.strip("/").split("/")
+            if len(bits) not in (2,3) or bits[0]!="panel" or not hmac.compare_digest(bits[1],self.app.panel_key):return self.reject()
+            if len(bits)==3:
+                if bits[2]=="screen.png":return self.png()
+                if bits[2]=="panel.css":
+                    return self.send_bytes(b"html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#fff}img{display:block;width:100%;height:100%;object-fit:contain}","text/css; charset=UTF-8")
+                return self.reject()
+            page=f'<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PhotoFrame</title><link rel="stylesheet" href="/panel/{self.app.panel_key}/panel.css"><img alt="" width="800" height="480" src="/panel/{self.app.panel_key}/screen.png"></html>'
+            # Entire document holds one image, no secrets beyond its read-only URL.
+            return self.send_bytes(page.encode(),"text/html; charset=UTF-8")
+        if not self.from_ingress():return self.reject(403)
+        if path=="/api/state":return self.obj(self.app.snapshot())
+        if path=="/api/curation-policy":return self.obj(self.app.curation_policy())
+        if path=="/api/kids-digest":return self.obj(self.app.kids_metadata())
+        if path=="/api/preview.png":return self.png()
+        fixed={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
+        if path in fixed:
+            file,m=fixed[path];return self.send_bytes((HERE/"web"/file).read_bytes(),m+"; charset=UTF-8")
+        return self.reject()
+    def do_POST(self):
+        if self.server.panel or not self.from_ingress():return self.reject(403)
+        if not hmac.compare_digest(self.headers.get("X-PhotoFrame-Request",""),ADMINTOKEN):return self.reject(403)
+        try:
+            length=int(self.headers.get("Content-Length","0"))
+            if not 0<length<=NO_BODY_LIMIT:raise ValueError("잘못된 요청 크기입니다.")
+            if self.headers.get_content_type()!="application/json":raise ValueError("JSON이 필요합니다.")
+            data=json.loads(self.rfile.read(length));assert isinstance(data,dict)
+            path=urlsplit(self.path).path
+            if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))
+            if path=="/api/kids-digest":
+                result=self.app.save_kids(data)
+                return self.obj(result,409 if result["status"]=="stale" else 200)
+            if path in ("/api/curated-once","/api/curated-stage"):
+                return self.obj(self.app.save_curation(data,path.endswith("stage")))
+            if path=="/api/config":self.app.config_save(data)
+            elif path=="/api/seeed-devices":return self.obj({"devices":self.app.seeed.options(data.get("key"))})
+            elif path=="/api/seeed-diagnose":return self.obj(self.app.seeed.diagnose())
+            elif path=="/api/seeed-playlist-check":return self.obj(self.app.seeed.verify_playlist(refresh=data.get("refresh") is True))
+            elif path=="/api/seeed-rotate":
+                if data.get("confirm") is not True:raise ValueError("앱 전용 목록 전환을 확인하세요.")
+                return self.obj(self.app.seeed.activate_playlist_rotation())
+            elif path=="/api/seeed":
+                self.app.seeed.configure(data)
+                self.app.condition.set()
+            elif path=="/api/mode":self.app.mode_change(data.get("mode"))
+            elif path=="/api/words":self.app.queue("words")
+            elif path=="/api/art":self.app.queue("art")
+            elif path=="/api/cloud-test":self.app.queue("cloud_test")
+            else:return self.reject()
+            return self.obj({"ok":True})
+        except (ValueError,TypeError,AttributeError,AssertionError) as exc:
+            return self.obj({"error":str(exc) if type(exc) is ValueError and not isinstance(exc,json.JSONDecodeError) else "입력값을 확인하세요."},400)
+        except Exception as exc:
+            LOG.warning("admin operation failed: %s",safe_error(exc));return self.obj({"error":"앱 설정을 처리하지 못했습니다."},500)
+
+def launch(app,host,port,panel):
+    s=ThreadingHTTPServer((host,port),Handler);s.app=app;s.panel=panel
+    threading.Thread(target=s.serve_forever,daemon=True).start();return s
+
+if __name__=="__main__":
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+    app=App(); launch(app,"0.0.0.0",8099,False);launch(app,"0.0.0.0",8100,True)
+    LOG.info("PhotoFrame running; open the HA app for setup.")
+    app.loop()

@@ -1,0 +1,47 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PhotoFrame</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<body><aside aria-label="앱 메뉴"><div class="brand"><span>▧</span><div><b>PhotoFrame</b><small>HOME ASSISTANT APP</small></div></div><nav><button class="active" type="button" data-page="control">▦　화면 제어</button><button type="button" data-page="schedule">◷　표시 스케줄</button><button type="button" data-page="art">▧　오늘의 명화</button><button type="button" data-page="kids">▤　키즈노트</button><button type="button" data-page="settings">⚙　앱 설정</button></nav><div class="device"><b>reTerminal E1002</b><small>800 × 480 · 순정 펌웨어</small></div></aside>
+<main><header><div><p>PhotoFrame / 관리</p><h1 id="pageTitle">화면 제어</h1></div><a href="" id="reload">새로고침</a></header><p id="message" role="status" aria-live="polite"></p>
+<section id="control"><div class="columns"><article><div class="row"><div><h2>화면 미리보기</h2><p class="muted">reTerminal E1002 · 800 × 480</p></div><span class="chip" id="previewMode">확인 중</span></div><div class="preview"><img id="preview" width="800" height="480" alt="HA에서 마지막으로 준비한 E1002 화면"></div></article>
+<article><h2>모드 전환</h2><p class="muted">현재 선택</p><div class="row"><h3 id="modeLabel">확인 중</h3><span class="chip" id="overrideLabel"></span></div><p class="muted">수동 선택은 다음 예약 전환까지 유지합니다.</p><div class="buttons"><button type="button" data-mode="art">▧　명화 모드</button><button type="button" data-mode="info">▤　알림장 모드</button><hr><button type="button" class="primary" data-mode="auto">⟲　스케줄대로 복귀</button></div><p class="accent" id="returnMode"></p><p class="muted" id="panelPublished"></p><p class="muted" id="seeedSummary"></p><p class="muted">미리보기가 바뀌어도 실제 패널은 다음 갱신 때 바뀝니다.</p></article></div><article><div class="row"><h2>오늘의 시간표</h2><span class="muted" id="dayLabel"></span></div><div class="timeline"><span>알림장</span><span>명화 · 정각 교체</span><span>알림장</span></div><div class="timeline-labels" id="timelineLabels"></div><p class="muted" id="nextTime"></p></article></section>
+<section id="schedule" hidden><article><div class="row"><h2>평일·주말 명화 시간</h2><button class="sub" type="button" id="scheduleDefaults">추천 기본값 적용</button></div><form id="scheduleForm" data-form="schedule"><div class="formgrid">
+<label>아침 알림장 시작<input required type="time" name="morning"></label><label>야간 갱신 중단<input required type="time" name="quiet"></label>
+<label>평일 명화 시작<input required type="time" name="weekday_start"></label><label>평일 명화 종료<input required type="time" name="weekday_end"></label>
+<label>주말 명화 시작<input required type="time" name="weekend_start"></label><label>주말 명화 종료<input required type="time" name="weekend_end"></label></div>
+<p class="muted">명화 모드 중에는 시작 시간과 매 정각에 작품을 바꿉니다. 시간은 한국 표준시입니다.</p><button class="primary sub">저장</button></form></article></section>
+<section id="art" hidden><p class="muted" id="artWarning" role="status"></p><article><div class="row"><h2>오늘 시간대별 선정작</h2><button type="button" class="sub" data-action="art">오늘 작품 다시 선정</button></div><p class="muted">아이 눈높이에서 편안하고 이야깃거리가 있는 작품을 고릅니다.</p><ol id="artworks" class="list"></ol></article><article><h2>오늘의 후보</h2><ol id="candidates" class="list"></ol></article></section>
+<section id="kids" hidden><article><h2>키즈노트 연동 및 자동 동기화</h2><p class="muted" id="syncStatus"></p><p class="muted" id="kidsReviewStatus"></p><form id="kidsForm" data-form="kids"><label>알림장·공지 요약<select name="kids_summary_provider"><option value="gpt">GPT 요약</option><option value="local">로컬 분류만</option></select></label><label class="check"><input type="checkbox" name="sync_enabled"> 매일 ‘지금 동기화’ 자동 실행</label><div class="formgrid">
+<label>실행 시각<input required type="time" name="sync_time"></label><label>허용 범위 ±분<input required type="number" min="1" max="60" name="sync_window"></label>
+<label>동기화 버튼 엔티티<input name="sync_button" placeholder="button.키즈노트_동기화" autocomplete="off"></label><label>백업 상태 센서 엔티티<input name="sync_sensor" placeholder="sensor.키즈노트_백업_상태" autocomplete="off"></label>
+<label class="wide">보관함 경로<input name="archive" autocomplete="off"></label>
+<label>첫째 아이 ID<input name="child1id" placeholder="보관함 children 폴더 ID"></label><label>첫째 표시 이름<input name="child1name" placeholder="첫째 이름"></label>
+<label>둘째 아이 ID<input name="child2id" placeholder="보관함 children 폴더 ID"></label><label>둘째 표시 이름<input name="child2name" placeholder="둘째 이름"></label></div>
+<p class="muted">기존 168시간 설정은 변경하지 않습니다. 상태 센서로 성공을 확인한 뒤 보관함을 다시 읽습니다.</p><button class="primary sub">저장</button></form></article></section>
+<section id="settings" hidden>
+<article><h2>SenseCraft PNG 자동 전송</h2><p class="muted" id="seeedStatus" role="status"></p>
+<button type="button" id="seeedDiagnose" class="sub">액자 연결 상태 확인</button>
+<p id="seeedDiagnostic" class="muted" role="status"></p>
+<form id="seeedForm" data-form="seeed" autocomplete="off"><div class="formgrid">
+<label class="wide">SenseCraft HMI API 키<input name="key" type="password" autocomplete="new-password" spellcheck="false" placeholder="최초 연결 또는 키 교체 시에만 입력"></label>
+<button type="button" class="sub" id="seeedList">기기 불러오기</button>
+<label>전송할 액자<select name="device_id" id="seeedDevice"><option value="">기기를 선택하세요</option></select></label>
+<label class="wide check"><input type="checkbox" name="enabled">화면이 바뀌면 자동 전송</label>
+<label class="wide check"><input type="checkbox" name="consent">아이 이름과 알림장 요약이 보이는 전체 PNG를 Seeed 클라우드에 보내고, 선택한 액자의 재생목록을 PhotoFrame 전용으로 전환하는 데 동의합니다.</label>
+<label class="wide check" id="seeedRetry" hidden><input type="checkbox" name="retry_create">이전 생성 결과 확인 후 재생목록 다시 만들기</label>
+</div><p class="muted">HA 주소나 포트 공개는 필요 없습니다. 키는 이 앱의 로컬 데이터에 저장됩니다. 기존 재생목록은 삭제하지 않습니다. 전송을 꺼도 이미 보낸 이미지와 페이지는 클라우드에 남을 수 있습니다.</p>
+<button type="submit" class="primary sub">전송 설정 저장</button> <button type="button" id="seeedForget" class="sub">전송 중지 및 키 삭제</button></form></article>
+<article><h2>명화 표시</h2><form id="displayForm" data-form="display"><div class="formgrid"><label>해설 글꼴 스타일<select name="art_style"><option value="white_outline">흰 글씨 · 검정 외곽선 (기본)</option><option value="black_on_white">검정 글씨 · 흰 바탕</option></select></label>
+<label>패널 해상도<input disabled value="E1002 · 800 × 480"></label><label>제목 크기 (px)<input type="number" min="14" max="34" name="title_size"></label><label>해설 크기 (px)<input type="number" min="10" max="19" name="description_size"></label>
+<label class="check wide"><input name="ai_crop" type="checkbox"> AI가 찾은 명화의 주 장면 중심으로 자르기</label>
+<label class="check wide"><input name="dither" type="checkbox"> 명화에만 6색 디더링 적용</label></div><p class="muted">주 장면을 자르면 잃게 되거나 분석 정보가 없으면 그림 전체를 원래 비율로 보여줍니다.</p><button class="primary sub">저장</button></form></article>
+<article><div class="row"><h2>영어 단어 · 날씨</h2><button type="button" class="sub" data-action="words">저장된 수준으로 단어 미리보기</button></div>
+<form id="learnForm" data-form="learn"><div class="formgrid"><label>나이<input name="age" type="number" min="3" max="18"></label><label>SR 점수<input name="sr" type="number" step="0.1" min="0" max="15"></label>
+<label class="wide">HA 날씨 엔티티<input name="weather_entity" placeholder="weather.home"></label><label class="wide"><input type="checkbox" name="weather_public_seoul">강수확률이 없으면 공개 서울시 예보 사용</label></div><p class="muted">하루 한 번 단어 네 개를 추천합니다. 복습할 단어가 있으면 새 단어 세 개와 복습 한 개로 구성합니다.</p><ol id="wordsList" class="list"></ol><button class="primary sub">저장</button></form></article>
+<article><div class="row"><h2>Cloudflare Workers AI</h2><button type="button" class="sub" data-action="cloud-test">예시 문장으로 연결 테스트</button></div>
+<p class="muted" id="cloudState"></p><form id="cloudForm" data-form="cloud"><div class="formgrid">
+<label>Account ID<input name="cloud_account" autocapitalize="none" autocomplete="off" spellcheck="false"></label><label>API Token<input type="password" name="cloud_token" placeholder="새 토큰을 넣을 때만 입력" autocomplete="new-password"></label>
+<label>영어 단어 추천<select name="words_provider"><option value="gpt">GPT 추천</option><option value="cloudflare">Cloudflare 모델 사용</option></select></label>
+<label>명화 선정 · AI 크롭<select name="art_provider"><option value="gpt">GPT 추천</option><option value="cloudflare">Cloudflare 모델 사용</option></select></label>
+<p class="wide muted" id="curationState"></p>
+<label class="check wide"><input type="checkbox" name="forget_token"> 저장한 토큰 삭제</label></div><p class="muted">토큰은 앱 설정에만 저장하고, 패널과 GitHub에는 넘기지 않습니다.</p><button class="primary sub">저장</button></form></article>
+<article><h2>패널 연결 주소</h2><p class="muted">LAN 브라우저 확인 전용입니다. 자동 전송은 위의 SenseCraft 설정을 사용하세요. 이 주소에는 화면 읽기 키가 있으니 외부에 공유하지 마세요.</p><label>HA 내부 주소<input id="panelHost" placeholder="예: homeassistant.local" autocomplete="off"></label><p><code id="panelUrl"></code></p><button type="button" id="copyUrl" class="sub">주소 복사</button></article></section>
+</main></body></html>
