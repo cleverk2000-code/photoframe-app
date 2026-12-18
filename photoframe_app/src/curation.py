@@ -43,7 +43,7 @@ def decode_art(data,target,schedule):
     seen=set()
     for item in data:
         if (not isinstance(item,dict) or not {"id","description_ko","description_en"}<=set(item) or
-            set(item)-{"id","description_ko","description_en","subject_box"}):
+            set(item)-{"id","description_ko","description_en","subject_box","title_side","caption_side","protected_boxes"}):
             raise ValueError("허용된 명화 ID와 한영 설명을 확인하세요.")
         ident=item["id"]
         if not isinstance(ident,str) or ident not in known or ident in seen:
@@ -58,6 +58,16 @@ def decode_art(data,target,schedule):
             if region is None:
                 raise ValueError("주 장면 범위는 0~1의 올바른 네 좌표여야 합니다.")
             work["subject_box"]=list(region)
+        for key in ("title_side", "caption_side"):
+            if key in item:
+                if item[key] not in ("left", "right"):
+                    raise ValueError("제목과 해설 위치는 각각 왼쪽 또는 오른쪽이어야 합니다.")
+                work[key] = item[key]
+        if "protected_boxes" in item:
+            boxes = item["protected_boxes"]
+            if not isinstance(boxes,list) or len(boxes)>8 or any(subject_box(x) is None for x in boxes):
+                raise ValueError("피사체 보호 범위는 올바른 0~1 좌표 상자 8개 이하여야 합니다.")
+            work["protected_boxes"] = [list(subject_box(x)) for x in boxes]
         works.append(work)
     return works,count
 

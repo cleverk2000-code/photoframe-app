@@ -78,7 +78,10 @@ class ControlTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ex:req(a,"/api/mode",{"mode":"info"})
                 self.assertEqual(ex.exception.code,403)
                 req(a,"/api/mode",{"mode":"info"},st["session"])
-                self.assertTrue(json.loads(req(a,"/api/state"))["manual"])
+                app.tick()  # No demo art is published; the valid info mode supplies a PNG.
+                state=json.loads(req(a,"/api/state"))
+                self.assertTrue(state["manual"])
+                self.assertEqual(state["published_mode"],"info")
                 req(a,"/api/config",{"art_style":"black_on_white","title_size":31,"description_size":16,"ai_crop":False},st["session"])
                 self.assertEqual(app.cfg["art_style"],"black_on_white")
                 self.assertFalse(app.cfg["ai_crop"])

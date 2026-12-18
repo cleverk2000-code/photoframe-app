@@ -29,6 +29,7 @@ class StockDeliveryTests(TestCase):
         stub.start()
         self.addCleanup(stub.stop)
         self.s.configure(dict(device_id=7, key="test-key", enabled=True, consent=True))
+        self.s.data.update(sole_photoframe_playlist_v1=True,sole_approved_device="7")
         self.s.offer(b"first", "info", T)
         self.s.data["alternate_playlist_id"] = 34
         self.s.save()
@@ -60,7 +61,7 @@ class StockDeliveryTests(TestCase):
         if path.startswith(V2+"device/playlist?"):
             row = self.pages.get(self.active, {"id":900, "name":"Other", "dither":3, "resolution":"800x480"})
             return {"playlist":{"id":88,"pages":[{"id":999, "page":row}]}}
-        if path in (V2+"playlist/upsert_pages", V2+"device/down_link"):
+        if path in (V2+"playlist/upsert_pages", V2+"device/deploy"):
             return True
         raise AssertionError("Unexpected route")
 
@@ -75,8 +76,8 @@ class StockDeliveryTests(TestCase):
         self.assertEqual(self.writes(), [])
         self.contact = 710
         self.tick(810)
-        self.assertEqual(self.writes(), [(V2+"device/down_link",
-                          {"type":1,"mac_address":MAC,"playlist_id":34})])
+        self.assertEqual(self.writes(), [(V2+"device/deploy",
+                          {"mode":"replace","mac_addresses":[MAC],"pages":[{"id":102,"sort":0}]})])
         self.s = Seeed(self.path)
         self.contact = 900
         self.tick(1050)
@@ -129,7 +130,7 @@ class StockDeliveryTests(TestCase):
     def test_timeout_is_not_replayed_and_disable_stops_readback(self):
         self.contact = 20
         self.tick(120)
-        self.error = V2+"device/down_link"
+        self.error = V2+"device/deploy"
         self.tick(280)
         self.assertIn("재요청 결과 미확인",self.s.status()["delivery_note"])
         self.s = Seeed(self.path)

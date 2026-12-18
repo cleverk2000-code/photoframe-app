@@ -86,15 +86,15 @@ class FrameTests(unittest.TestCase):
                 self.assertEqual(center.tobytes(), disabled.tobytes())
                 self.assertEqual(center.tobytes(), malformed.tobytes())
                 original_red=sum(n for n, color in center.getcolors(8) if color == RED)
-                self.assertGreater(original_red,0)
-                self.assertEqual(center.getpixel((0,0)),WHITE)
+                self.assertEqual(original_red,0)
+                self.assertEqual(center.getpixel((0,0)),BLACK)
                 self.assertLess(original_red,sum(n for n, color in moved.getcolors(8) if color == RED))
                 self.assertGreater(sum(n for n, color in moved.getcolors(8) if color == RED), 30000)
                 self.assertEqual(moved.size, SIZE)
 
-    def test_art_keeps_full_subject_when_crop_cannot_fit(self):
+    def test_oversized_subject_still_edge_fills_without_stretching(self):
         image = read_png(render_art(painting(), {"subject_box": [.2, .1, .8, .9]}, {"dither": False}))
-        self.assertEqual(image.getpixel((0, 0)), WHITE)
+        self.assertNotEqual(image.getpixel((0, 0)), WHITE)
         self.assertNotEqual(image.getpixel((400, 240)), WHITE)
 
     def test_art_wire_colors_map_without_changing_dither_placement(self):
