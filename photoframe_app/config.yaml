@@ -1,7 +1,7 @@
 name: PhotoFrame
 slug: photoframe
 description: Private Home Assistant dashboard and artwork for the stock reTerminal E1002.
-version: "0.1.21"
+version: "0.1.22"
 arch:
   - amd64
   - aarch64

@@ -49,6 +49,24 @@ class FrameTests(unittest.TestCase):
         encoded = Image.open(io.BytesIO(render_info(data, {}, now)))
         self.assertEqual(encoded.mode,"RGB")
 
+    def test_info_glyphs_are_binary_and_opt_in_only(self):
+        from render import _info_glyph_mask, _label
+        mask, _, _ = _info_glyph_mask("알림장 Quiet", 13, False, "lt")
+        self.assertEqual(set(mask.getdata()), {0, 255})
+        current = Image.new("RGB", (160, 40), WHITE)
+        improved = current.copy()
+        _label(ImageDraw.Draw(current), 4, 4, "알림장 Quiet", 13, color=BLACK)
+        _label(ImageDraw.Draw(improved), 4, 4, "알림장 Quiet", 13, color=BLACK, native_info=True)
+        self.assertTrue(set(c for _, c in improved.getcolors(8)) <= {WHITE, BLACK})
+        self.assertNotEqual(current.tobytes(), improved.tobytes())
+        now = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+        with patch("render._info_glyph_mask", wraps=_info_glyph_mask) as rasterize:
+            render_info({}, {}, now)
+            self.assertGreater(rasterize.call_count, 0)
+        with patch("render._info_glyph_mask", side_effect=AssertionError("Info-only renderer used for art")):
+            render_art(painting(), {"title":"명화 제목", "description_ko":"그림 이야기"}, {})
+            render_art(None, {}, {})
+
     def test_art_caption_styles_and_native_palette(self):
         item = {"title": "명화 제목", "artist": "작가", "year": "1700", "description_ko": "아이를 위한 그림 이야기입니다.",
                 "description_en": "A little story about the artist and the painting."}

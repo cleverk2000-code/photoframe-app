@@ -133,13 +133,39 @@ def _quantized(image, dither, colors=PALETTE):
     ).convert("RGB")
 
 
-def _label(draw, x, y, text, size, *, bold=False, color=BLACK, anchor="lt", maxw=None):
+def _info_glyph_mask(text, size, bold, anchor):
+    """Rasterize information glyphs at 4x and return a binary coverage mask.
+    
+    A quarter-pixel outline reinforces small regular strokes; bold glyphs
+    need only the tuned coverage threshold. No dithering or grey is emitted.
+    The mask is aligned to the native pixel grid and retains the original
+    anchor and nominal text size.
+    """
+    scale = 4
+    font = _font(size * scale, bold)
+    stroke = 1 if not bold and size <= 18 else 0
+    left, top, right, bottom = font.getbbox(text, anchor=anchor, stroke_width=stroke)
+    l, t = left // scale - 2, top // scale - 2
+    r, b = (right + scale - 1) // scale + 2, (bottom + scale - 1) // scale + 2
+    mask = Image.new("L", ((r-l)*scale, (b-t)*scale))
+    ImageDraw.Draw(mask).text((-l*scale, -t*scale), text, font=font, fill=255,
+                              anchor=anchor, stroke_width=stroke, stroke_fill=255)
+    mask = mask.resize((r-l, b-t), Image.Resampling.BOX)
+    threshold = 112 if bold else 118
+    return mask.point(lambda v: 255 if v >= threshold else 0), l, t
+
+
+def _label(draw, x, y, text, size, *, bold=False, color=BLACK, anchor="lt", maxw=None, native_info=False):
     font = _font(size, bold)
     text = _clean(text)
     if maxw is not None:
         text = _short(text, font, maxw)
     if text:
-        draw.text((x, y), text, font=font, fill=color, anchor=anchor)
+        if native_info:
+            mask, left, top = _info_glyph_mask(text, size, bold, anchor)
+            draw.bitmap((round(x)+left, round(y)+top), mask, fill=color)
+        else:
+            draw.text((x, y), text, font=font, fill=color, anchor=anchor)
 
 
 def _number(value, suffix):
@@ -226,7 +252,7 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
     target_day,tomorrow = weather_display(now)
     weather = weather if isinstance(weather, dict) and weather.get("date",target_day.isoformat())==target_day.isoformat() else {}
     def t(x, y, value, size, *, color=E1002_BLACK, **kw):
-        _label(d, x, y, value, size, color=color, **kw)
+        _label(d, x, y, value, size, color=color, native_info=True, **kw)
     def rule(x, y, x2, width=1, color=E1002_BLACK):
         d.line((x, y, x2, y), fill=color, width=width)
 
