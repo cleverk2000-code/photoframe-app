@@ -32,6 +32,7 @@
 <article><h2>명화 표시</h2><form id="displayForm" data-form="display"><div class="formgrid"><label>해설 글꼴 스타일<select name="art_style"><option value="white_outline">흰 글씨 · 검정 외곽선 (기본)</option><option value="black_on_white">검정 글씨 · 흰 바탕</option></select></label>
 <label>패널 해상도<input disabled value="E1002 · 800 × 480"></label><label>제목 크기 (px)<input type="number" min="14" max="34" name="title_size"></label><label>해설 크기 (px)<input type="number" min="10" max="19" name="description_size"></label>
 <label class="check wide"><input name="ai_crop" type="checkbox"> AI가 찾은 명화의 주 장면 중심으로 자르기</label>
+<label class="check wide"><input name="gpt_text_position" type="checkbox"> GPT 추천으로 제목·해설 위치 자동 조정 (얼굴·피사체 가림 방지)</label>
 <label class="check wide"><input name="dither" type="checkbox"> 명화에만 6색 디더링 적용</label></div><p class="muted">주 장면을 자르면 잃게 되거나 분석 정보가 없으면 그림 전체를 원래 비율로 보여줍니다.</p><button class="primary sub">저장</button></form></article>
 <article><div class="row"><h2>영어 단어 · 날씨</h2><button type="button" class="sub" data-action="words">저장된 수준으로 단어 미리보기</button></div>
 <form id="learnForm" data-form="learn"><div class="formgrid"><label>나이<input name="age" type="number" min="3" max="18"></label><label>SR 점수<input name="sr" type="number" step="0.1" min="0" max="15"></label>

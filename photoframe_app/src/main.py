@@ -1,15 +1,21 @@
 """HA ingress administration, scheduled frame generation, and token-scoped read-only panel."""
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import copy,hmac,json,logging,os,re,secrets,threading,time
 from urllib.parse import urlsplit,parse_qs
 
+from PIL import Image
+
 from control import DEFAULT,DEFAULT_TIMES,to_time,at,daily,programmed,next_transition,slot_index,slots_today,parse_ts,sync_plan,validate_schedule,weather_display,DAILY_WORD_COUNT
 from render import render_art,render_info,native_art_png
 from sources import Sources,merge_weather,weather_for_day
 from seeed import Seeed
+from seeed_membership import direct_scope
+from seeed_art_canary import apply_open_art
+from seeed_owned_auto import read_status
 from chicago import CATALOG
 from curation import import_bundle
 from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
@@ -24,7 +30,6 @@ INFO_COLOR_PROFILE=3
 KR_HOLIDAY_ENTITY='calendar.daehanmingug'
 KST=ZoneInfo('Asia/Seoul')
 WEATHER_METRICS_PROFILE=1
-DEMO_ART={"title":"첫걸음","artist":"빈센트 반 고흐","year":"1890","description_ko":"아이의 첫걸음을 두 팔을 벌려 기다려요.","description_en":"A child takes a first step toward open arms.","source_url":"https://www.metmuseum.org/art/collection/search/436526"}
 ENTITY=r"^[a-z][a-z0-9_]*\.[a-z0-9_]+$"
 
 def load(path,default):
@@ -92,7 +97,7 @@ class App:
     def config_save(self,payload):
         with self.lock:
             c=copy.deepcopy(self.cfg); cloud=dict(self.cloud)
-            bools=("dither","ai_crop","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
+            bools=("dither","ai_crop","gpt_text_position","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
             for k in bools:
                 if k in payload:
                     if not isinstance(payload[k],bool):raise ValueError("켜기/끄기 값이 잘못되었습니다.")
@@ -167,6 +172,7 @@ class App:
             payload={"settings":safe,"session":ADMINTOKEN,"mode":desired,
                 "scheduled_mode":programmed_mode,"quiet":quiet,"manual":bool(expiry and expiry>now),
                 "published_mode":self.state.get("published_mode"),"published_at":self.state.get("published_at"),
+                "published_art_id":self.state.get("published_art_id"),
                 "next_transition":next_transition(now,self.cfg["schedule"]).isoformat(),"now":now.isoformat(),
                 "art_start":a.strftime("%H:%M"),"art_end":b.strftime("%H:%M"),"slot_times":[s.isoformat() for s in slots_today(now,self.cfg["schedule"])],
                 "artwork":self.cache.get("artworks",[]),"candidates":self.cache.get("candidates",[]),
@@ -193,15 +199,12 @@ class App:
             if self.cache.get("art_day") and self.cache["art_day"]!=now.date().isoformat():
                 payload["artwork"],payload["candidates"]=[],[]
             if self.cache.get("art_attempt") and not self.cache.get("artworks"):
-                offline = dict(DEMO_ART, id="436526", reason="기본 내장 작품 · 온라인 선정 대기")
-                payload["artwork"]=[offline]
                 if not payload["candidates"]:
-                    payload["candidates"]=[offline]
                     payload["status_errors"]["art_candidates"]="catalog_empty"
                 else:
                     payload["status_errors"]["art_select"]="selection_empty"
             for key in ("artwork","candidates"):
-                payload[key]=[{k:i.get(k) for k in ("id","title","artist","year","description_ko","description_en","reason","source_url","subject_box") if k in i} for i in payload[key]]
+                payload[key]=[{k:i.get(k) for k in ("id","title","artist","year","description_ko","description_en","reason","source_url","subject_box","title_side","caption_side","protected_boxes") if k in i} for i in payload[key]]
             return payload
 
     def queue(self,job):
@@ -518,29 +521,42 @@ class App:
             not isinstance(before_weather.get("period_metrics"),dict))
         if quiet and not(ov and ov>n) and "panel" in self.frames and not (color_upgrade or weather_boundary or curated):
             return
+        shown_art_id=None
         if mode=="info":
             self.state["holiday_ready_on_frame"]=self.cache.get("holiday_month")==n.strftime("%Y-%m")
             ok,png=self.guarded("render_info",lambda:render_info(self.cache,c,n))
             if not ok:return False
         else:
             rows=self.cache.get("artworks",[])
-            if not rows:
-                ok,png=self.guarded("render_art",lambda:render_art((HERE/"assets/first-steps.jpg").read_bytes(),DEMO_ART,c))
-                if not ok:return
-            else:
-                item=rows[slot_index(n,c["schedule"]) % len(rows)]
-                local=self.path/"art-image.bin"
-                ident=str(item.get("id",""))+":"+str(item.get("image_url",""))
-                if ident!=self.cache.get("downloaded_art") or not local.is_file():
-                    ok,data=self.guarded("art_image",lambda:self.source.art_image(item))
-                    if ok and data:
-                        local.write_bytes(data);self.cache["downloaded_art"]=ident
-                if self.cache.get("downloaded_art")!=ident or not local.is_file():
-                    if self.state.get("published_mode")=="art" and "panel" in self.frames:return False
-                    ok,png=self.guarded("render_art",lambda:render_art((HERE/"assets/first-steps.jpg").read_bytes(),DEMO_ART,c))
-                else:
-                    ok,png=self.guarded("render_art",lambda:render_art(local.read_bytes(),item,c))
+            art_day=self.cache.get("art_day")
+            if not rows or (art_day and art_day!=n.date().isoformat()):
+                self.frame_errors["render_art"]="selection_empty"
+                return False
+            item=rows[slot_index(n,c["schedule"]) % len(rows)]
+            if not isinstance(item,dict) or not item.get("id"):
+                self.frame_errors["render_art"]="art_id_missing"
+                return False
+            local=self.path/"art-image.bin"
+            ident=str(item["id"])+":"+str(item.get("image_url",""))
+            if ident!=self.cache.get("downloaded_art") or not local.is_file():
+                ok,data=self.guarded("art_image",lambda:self.source.art_image(item))
+                if not ok or not data:return False
+                # Verify original bytes before marking a new image as cached.
+                def verified_art():
+                    with Image.open(BytesIO(data)) as source:source.verify()
+                    return True
+                ok,_=self.guarded("art_image",verified_art)
                 if not ok:return False
+                local.write_bytes(data);self.cache["downloaded_art"]=ident
+            def validated_render():
+                raw=local.read_bytes()
+                with Image.open(BytesIO(raw)) as source:source.load()
+                return render_art(raw,item,c)
+            ok,png=self.guarded("render_art",validated_render)
+            if not ok:
+                self.cache.pop("downloaded_art",None)
+                return False
+            shown_art_id=str(item["id"])
         if mode=="info":
             self.state["info_color_profile"]=INFO_COLOR_PROFILE
             shown=self.cache.get("weather") or {}
@@ -558,6 +574,7 @@ class App:
                           "rain_source":period.get("rain_source") if period.get("rain_source") in ("ha","open_meteo_seoul") else None}
                     for key in ("am","pm") for period in [shown.get(key) or {}]}
 
+        self.state["published_art_id"]=shown_art_id
         if png==self.frames.get("panel"):return True
         self.frames["panel"]=png
         self.state.update(published_mode=mode,published_at=n.isoformat())
@@ -569,7 +586,9 @@ class App:
             cfg=copy.deepcopy(self.cfg);cloud=dict(self.cloud);inbox=set(self.pending);self.pending.clear()
             self.work_running=True
         try:
-            if boot and (self.path/"panel.png").is_file():self.frames["panel"]=(self.path/"panel.png").read_bytes()
+            if boot and (self.path/"panel.png").is_file():
+                legacy_art=(self.state.get("published_mode")=="art" and not self.state.get("published_art_id"))
+                if not legacy_art:self.frames["panel"]=(self.path/"panel.png").read_bytes()
             n=self.local_now()
             if self.release_curation(n,cfg):
                 if "kids-summary" in inbox:self.refresh_kids(n,cfg)
@@ -588,7 +607,7 @@ class App:
                 if self.cache.get("curated_art_day")!=n.date().isoformat():self.update_art(n,cfg,cloud)
                 return
             self.update_content(n,cfg,cloud,inbox)
-            keys={k:cfg.get(k) for k in ("schedule","title_size","description_size","art_style","dither","ai_crop")}
+            keys={k:cfg.get(k) for k in ("schedule","title_size","description_size","art_style","dither","ai_crop","gpt_text_position")}
             now=self.local_now()
             if cfg["weather_entity"]:
                 self.refresh_weather_view(now)
@@ -597,6 +616,7 @@ class App:
             fingerprint=json.dumps([now.date().isoformat(),current,programmed(now,cfg["schedule"])[1],slot_index(now,cfg["schedule"]) if current=="art" else None,keys,self.cache.get("children"),self.cache.get("weather"),self.cache.get("words"),self.cache.get("holiday_dates"),self.cache.get("artworks") if current=="art" else None],sort_keys=True,default=str)
             if fingerprint!=getattr(self,"last_fingerprint",None) or "force" in inbox:
                 if self.draw(now,cfg) is not False:self.last_fingerprint=fingerprint
+                else:self.last_fingerprint=None
             if getattr(self,"last_fingerprint",None) == fingerprint and not self.condition.is_set() and time.monotonic() >= getattr(self,"send_after",0):
                 frame=self.frames.get("panel")
                 mode=self.state.get("published_mode")
@@ -685,6 +705,12 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/config":self.app.config_save(data)
             elif path=="/api/seeed-devices":return self.obj({"devices":self.app.seeed.options(data.get("key"))})
             elif path=="/api/seeed-diagnose":return self.obj(self.app.seeed.diagnose())
+            elif path=="/api/seeed-owned-auto-check":return self.obj(read_status(self.app.seeed))
+            elif path=="/api/seeed-art-canary":return self.obj(apply_open_art(self.app.seeed,data))
+            elif path=="/api/seeed-direct-scope":return self.obj(direct_scope(self.app.seeed.path.parent,data))
+            elif path=="/api/seeed-workspace-scratch":
+                from seeed_workspace_scratch import admin_once
+                return self.obj(admin_once(self.app.path,data))
             elif path=="/api/seeed-playlist-check":return self.obj(self.app.seeed.verify_playlist(refresh=data.get("refresh") is True))
             elif path=="/api/seeed-rotate":
                 if data.get("confirm") is not True:raise ValueError("앱 전용 목록 전환을 확인하세요.")

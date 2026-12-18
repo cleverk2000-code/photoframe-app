@@ -255,6 +255,16 @@ class Seeed:
                     ids.append((prefix+kind, int(value) == d.get(kind+"_id")))
             out[kind+"_matches"] = dict(ids)
         # Only indicate the presence of vendor manifest fields, never their values.
+        # Use the same read-only status response as the official Seeedash settings screen.
+        try:
+            status = request(d["key"], "/api/v1/user/device/status/"+str(d["device_id"]))
+            for field in ("actual_interval","target_interval","actual_deep_sleep_enabled","target_deep_sleep_enabled"):
+                value=status.get(field) if isinstance(status,dict) else None
+                if type(value) in (int,bool):out[field]=value
+            out["interval_status_available"]=isinstance(status,dict)
+        except DeliveryError as exc:
+            out["interval_status_available"]=False
+            if type(exc.code) is int:out["interval_status_code"]=exc.code
         out["manifest_fields"] = [k for k in ("manifest","manifest_url","epd_url","images","playlist","pages","image_list","file_list","screen","sync_status","last_sync") if k in row]
         return out
 
@@ -415,8 +425,12 @@ class Seeed:
             self.save()
             if retry:
                 try:
-                    request(d["key"], V2+"device/down_link",
-                            {"mac_address": d["mac"], "type": 1, "playlist_id": d["playlist_id"]})
+                    if d.get("sole_deploy_v2"):
+                        request(d["key"], V2+"device/deploy",
+                                {"mode":"replace","mac_addresses":[d["mac"]],"pages":[{"id":d["page_id"],"sort":0}]})
+                    else:
+                        request(d["key"], V2+"device/down_link",
+                                {"mac_address": d["mac"], "type": 1, "playlist_id": d["playlist_id"]})
                 except DeliveryError:
                     return
                 watch.update(state="retry", accepted=ts, post_contact=False)
@@ -543,7 +557,36 @@ class Seeed:
             # A color-mode/profile change invalidates even an identical PNG.
             # Include the profile in identity to migrate previously B/W pages once.
             identity = PAGE_PROFILE + ":" + digest
-            same = identity == d.get("sent_hash") and not d.get("pending")
+            # A proved stable slot uses scoped refresh, never the legacy whole-list command.
+            if not d.get("sole_photoframe_playlist_v1"):
+                # One-time, explicitly approved migration away from prior test assignments.
+                # Keep the old owner receipt on disk for recovery, but never deploy it.
+                from seeed_owned_auto import settings_receipt
+                try:
+                    previous = settings_receipt(self)
+                    if (not previous or str(previous["device"]) != str(d.get("device_id"))
+                            or devices(d["key"]).get(str(d["device_id"]), {}).get("mac") != d.get("mac")):
+                        return
+                    backup = self.path.with_name("seeed.before-sole-photoframe.json")
+                    if not backup.exists():
+                        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(fd, "w") as fp:
+                            json.dump(d, fp)
+                            fp.flush()
+                            os.fsync(fp.fileno())
+                    for field in ("playlist_id","alternate_playlist_id","page_id","pending","sent_hash",
+                                  "creating","delivery_watch","downlink","rotation_arming"):
+                        d.pop(field, None)
+                    d["sole_photoframe_playlist_v1"] = True
+                    d["sole_approved_device"] = str(d["device_id"])
+                    self.save()
+                except Exception:
+                    self.error = "전용 재생목록 전환 확인 필요"
+                    self.retry = time.monotonic() + 90
+                    return
+            if d.get("sole_approved_device") != str(d.get("device_id")):
+                return
+            same = identity == d.get("sent_hash") and not d.get("pending") and d.get("sole_deploy_v2") is True
             if same:
                 watch = d.get("delivery_watch") or {}
                 if (not watch.get("next") or now.timestamp() < watch["next"]
@@ -579,6 +622,14 @@ class Seeed:
             last_playlist = d.get("playlist_id")
             alternate = d.get("alternate_playlist_id")
             playlist = alternate or last_playlist
+            if last_playlist and not alternate and d.get("sent_hash") and d.get("sole_deploy_v2") and not d.get("creating_alternate"):
+                stage = "전용 보조 재생목록 생성"
+                if not checkpoint(creating_alternate=True):
+                    return
+                alternate = get_id(request(key, V2+"playlist", {"name":"PhotoFrame " + secrets.token_hex(4), "mac_address":mac}), "playlist_id")
+                if alternate == last_playlist or not checkpoint(alternate_playlist_id=alternate,creating_alternate=False):
+                    raise DeliveryError("전용 재생목록 확인 필요")
+                playlist = alternate
             if not playlist:
                 stage = "재생목록 생성"
                 if d.get("creating"):
@@ -589,6 +640,16 @@ class Seeed:
                 if not checkpoint(playlist_id=playlist, creating=False):
                     return
             pending = d.get("pending") or {}
+            if (not pending and not d.get("sole_deploy_v2") and d.get("sent_hash")==identity
+                    and d.get("page_id") and d.get("playlist_id")):
+                prior = self._inspect_playlist(d)
+                old_watch = d.get("delivery_watch") or {}
+                if (prior.get("own_count")==1 and prior.get("own_latest") is True
+                        and prior.get("own_asset_matches") is True and prior.get("own_e6") is True
+                        and prior.get("own_resolution_800x480") is True and old_watch.get("asset")):
+                    pending={"digest":identity,"page_id":d["page_id"],"asset":old_watch["asset"]}
+                    if not checkpoint(pending=pending):
+                        return
             if pending.get("digest") != identity:
                 if not active():
                     return
@@ -608,8 +669,14 @@ class Seeed:
             request(key, V2+"playlist/upsert_pages", {"playlist_id": playlist, "pages": [{"id": pending["page_id"], "sort": 0}]})
             if not active():
                 return
+            stage = "전용 재생목록 검증"
+            listed = request(key,V2+"playlist/pages?"+urlencode({"playlist_id":playlist}))
+            pages = listed.get("pages") if isinstance(listed,dict) else listed
+            if (not isinstance(pages,list) or len(pages)!=1 or
+                    not any(_known_frame(row,{"page":pending["page_id"]}) for row in (pages[0],_page_meta(pages[0])))):
+                raise DeliveryError("PhotoFrame 한 페이지만 확인되지 않아 배포하지 않았습니다.")
             stage = "기기 배포"
-            result = request(key, V2+"device/down_link", {"type": 1, "playlist_id": playlist, "mac_address": mac})
+            result = request(key, V2+"device/deploy", {"mode":"replace","mac_addresses":[mac],"pages":[{"id":pending["page_id"],"sort":0}]})
             with self.lock:
                 shape = "none" if result is None else type(result).__name__
                 slots={"playlist_id":playlist,"alternate_playlist_id":last_playlist} if alternate else {}
@@ -623,7 +690,7 @@ class Seeed:
                 watch = {"accepted": ts, "next": ts + 90, "state": "waiting",
                          "page": pending["page_id"], "slot": playlist,
                          "tag": "PhotoFrame " + digest[:12], "asset": pending.get("asset"), "prior": prior}
-                if checkpoint(**slots, delivery_watch=watch, downlink={"accepted": True, "result_type": shape}, pending=None, page_id=pending["page_id"], mode=mode, sent_hash=identity, last_sent=now.isoformat()):
+                if checkpoint(**slots, sole_deploy_v2=True, delivery_watch=watch, downlink={"accepted": True, "result_type": shape}, pending=None, page_id=pending["page_id"], mode=mode, sent_hash=identity, last_sent=now.isoformat()):
                     self.retry = self.failures = 0
                     self.error = ""
         except Exception as exc:

@@ -397,19 +397,74 @@ def _frame_art(source: Image.Image, value) -> Image.Image:
     region = subject_box(value)
     method = Image.Resampling.LANCZOS
     if region is None:
-        return ImageOps.pad(source, SIZE, method=method, color=WHITE)
+        return ImageOps.fit(source, SIZE, method=method, centering=(.5, .5))
 
     w, h = source.size
     scale = max(SIZE[0] / w, SIZE[1] / h)
     crop_w, crop_h = min(w, SIZE[0] / scale), min(h, SIZE[1] / scale)
     left, top, right, bottom = (region[0]*w, region[1]*h, region[2]*w, region[3]*h)
-    if right - left > crop_w + 1e-7 or bottom - top > crop_h + 1e-7:
-        # No crop at this aspect ratio can preserve the subject; keep the whole painting.
-        return ImageOps.pad(source, SIZE, method=method, color=WHITE)
 
     x = max(0., min(w - crop_w, (left + right - crop_w) / 2.))
     y = max(0., min(h - crop_h, (top + bottom - crop_h) / 2.))
     return source.resize(SIZE, resample=method, box=(x, y, min(w, x + crop_w), min(h, y + crop_h)))
+
+
+def _visible_boxes(values, size, crop_region):
+    """Project native-image normalized rectangles through the same fill crop."""
+    w, h = size
+    zoom = max(SIZE[0] / w, SIZE[1] / h)
+    cw, ch = min(w,SIZE[0]/zoom), min(h,SIZE[1]/zoom)
+    center = subject_box(crop_region)
+    cx, cy = ((center[0]+center[2])/2,(center[1]+center[3])/2) if center else (.5,.5)
+    ox, oy = max(0.,min(w-cw,cx*w-cw/2)), max(0.,min(h-ch,cy*h-ch/2))
+    boxes=[]
+    for raw in values:
+        rect=subject_box(raw)
+        if rect is None:continue
+        a,b,c,d=rect
+        projected=(max(0.,(a*w-ox)*zoom),max(0.,(b*h-oy)*zoom),
+                   min(SIZE[0],(c*w-ox)*zoom),min(SIZE[1],(d*h-oy)*zoom))
+        if projected[0]<projected[2] and projected[1]<projected[3]:
+            boxes.append(projected)
+    return boxes
+
+
+def _text_side(left, right, boxes, recommended=None):
+    def coverage(bounds):
+        x,y,r,b=bounds
+        return sum(max(0,min(r,c)-max(x,a))*max(0,min(b,d)-max(y,k))
+                   for a,k,c,d in boxes)
+    if not boxes:
+        return recommended if recommended in ("left","right") else "right"
+    a,b=coverage(left),coverage(right)
+    if a==0 and b==0:return "right"
+    if a==b:return recommended if recommended in ("left","right") else "right"
+    return "left" if a<b else "right"
+
+
+def _safe_text_group(group, kind, item, size, crop_region, opaque):
+    if not group:return group
+    if kind=="title":
+        left=[(22,y,s,z,"lt") for _,y,s,z,_ in group]
+    else:
+        left=[(22,y,s,z,a) for _,y,s,z,a in group]
+    d=ImageDraw.Draw(Image.new("L",(1,1)))
+    def bounds(lines):
+        boxes=[d.textbbox((x,y),s,font=_font(z,True),anchor=a) for x,y,s,z,a in lines]
+        margin=8 if opaque else 3
+        return min(x[0] for x in boxes)-margin, min(x[1] for x in boxes)-margin, max(x[2] for x in boxes)+margin, max(x[3] for x in boxes)+margin
+    rec=item.get(kind+"_side")
+    # GPT visual review of today's existing artwork, before the new curator fields.
+    if str(item.get("id"))=="14655" and rec not in ("left","right") and not item.get("protected_boxes"):
+        return left if kind=="caption" else group
+    raw=item.get("protected_boxes")
+    raw=raw if isinstance(raw,(list,tuple)) else []
+    # Explicit GPT choices on legacy/uncalibrated items take precedence over a
+    # coarse subject box. New submissions include small protected regions.
+    if not raw and rec not in ("left","right") and item.get("subject_box"):
+        raw=[item["subject_box"]]
+    boxes=_visible_boxes(raw,size,crop_region)
+    return left if _text_side(bounds(left),bounds(group),boxes,rec)=="left" else group
 
 
 def render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:
@@ -421,7 +476,9 @@ def render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:
             with Image.open(io.BytesIO(image_bytes)) as source:
                 if source.width * source.height <= 34_000_000:
                     region = item.get("subject_box") if settings.get("ai_crop", True) else None
-                    framed = _frame_art(ImageOps.exif_transpose(source).convert("RGB"), region)
+                    upright = ImageOps.exif_transpose(source).convert("RGB")
+                    source_size = upright.size
+                    framed = _frame_art(upright, region)
                     plate = _quantized(framed, bool(settings.get("dither", True)))
                     valid = True
         except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
@@ -468,6 +525,10 @@ def render_art(image_bytes: bytes | None, item: dict, settings: dict) -> bytes:
     for line in en:
         bottom.append((778-width, y, line, desc_en_size, "lt"))
         y += step_en
+
+    if settings.get("gpt_text_position", True):
+        top = _safe_text_group(top, "title", item, source_size, region, opaque)
+        bottom = _safe_text_group(bottom, "caption", item, source_size, region, opaque)
 
     fills, outlines = Image.new("L", SIZE), Image.new("L", SIZE)
     fd, od = ImageDraw.Draw(fills), ImageDraw.Draw(outlines)

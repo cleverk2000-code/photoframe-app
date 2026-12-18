@@ -28,8 +28,10 @@ class SeeedTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)
         self.calls = []
-        self.fail = None
+        self.failed_endpoint = None
         self.pid = 55
+        self.next_playlist=33
+        self.playlists={}
         self.mac = MAC
         self.stub = patch("seeed.request", side_effect=self.fake)
         self.stub.start()
@@ -38,14 +40,16 @@ class SeeedTests(unittest.TestCase):
     def fake(self, key, endpoint, body=None, png=None):
         self.assertEqual(key, KEY)
         self.calls.append((endpoint,body,png))
-        if endpoint == self.fail:
+        if endpoint == self.failed_endpoint:
             raise DeliveryError("Server unavailable")
         if endpoint == V2+"device/list":
             return {"list":[{"id":7,"device_name":"Frame","mac_address":self.mac},
                             {"id":8,"device_name":"Other","mac_address":"00:11:22:33:44:66"}]}
         if endpoint == V2+"playlist":
             self.assertEqual(body["mac_address"], MAC)
-            return {"id":33}
+            destination=self.next_playlist
+            self.next_playlist+=1
+            return {"id":destination}
         if endpoint == "/api/v1/oss/file/upload":
             return {"data":{"image_url":"https://example.org/signed-asset"}}
         if endpoint == V2+"page":
@@ -56,11 +60,18 @@ class SeeedTests(unittest.TestCase):
             self.pid += 1
             return {"ids":[self.pid]}
         if endpoint == V2+"playlist/upsert_pages":
-            self.assertEqual(body, {"playlist_id":33, "pages":[{"id":self.pid,"sort":0}]})
+            self.assertEqual(body["pages"],[{"id":self.pid,"sort":0}])
+            self.playlists[body["playlist_id"]]=body["pages"]
             return True
-        self.assertEqual(endpoint, V2+"device/down_link")
-        self.assertEqual(body, {"mac_address": MAC, "type": 1, "playlist_id": 33})
+        if endpoint.startswith(V2+"playlist/pages?playlist_id="):
+            return {"pages":self.playlists[int(endpoint.rsplit("=",1)[1])]}
+        self.assertEqual(endpoint, V2+"device/deploy")
+        self.assertEqual(body,{"mode":"replace","mac_addresses":[MAC],"pages":[{"id":self.pid,"sort":0}]})
         return True
+
+    def admit_existing(self, seeed):
+        seeed.data.update(sole_photoframe_playlist_v1=True,sole_approved_device="7")
+        seeed.save()
 
     def count(self, suffix):
         return sum(ep == V2+suffix for ep,_,_ in self.calls)
@@ -90,6 +101,7 @@ class SeeedTests(unittest.TestCase):
                 self.assertEqual(rows[0],{"id":"7","name":"Frame"})
                 self.assertFalse(app.seeed.path.exists())
                 api("seeed",CONFIG,token)
+                self.admit_existing(app.seeed)
                 app.condition.clear()
                 app.tick()
                 uploaded = [png for _,_,png in self.calls if png]
@@ -100,9 +112,9 @@ class SeeedTests(unittest.TestCase):
                 self.assertNotIn("signed-asset",json.dumps(st))
                 self.assertTrue(st["seeed"]["last_sent"])
                 self.assertEqual(app.seeed.path.stat().st_mode & 0o777,0o600)
-                self.assertEqual(self.count("device/down_link"),1)
+                self.assertEqual(self.count("device/deploy"),1)
                 app.tick()
-                self.assertEqual(self.count("device/down_link"),1)
+                self.assertEqual(self.count("device/deploy"),1)
             finally:
                 for server in (admin,panel):
                     server.shutdown()
@@ -111,23 +123,24 @@ class SeeedTests(unittest.TestCase):
     def test_retry_dedup_restart_and_change(self):
         s = Seeed(self.path)
         s.configure(CONFIG)
-        self.fail = V2+"device/down_link"
+        self.admit_existing(s)
+        self.failed_endpoint = V2+"device/deploy"
         s.offer(b"one","info",NOW)
         self.assertIsNone(s.status()["last_sent"])
         self.assertIn("기기 배포",s.status()["error"])
-        self.fail = None
+        self.failed_endpoint = None
         s.offer(b"one","info",NOW)
-        self.assertEqual(self.count("device/down_link"),1)
+        self.assertEqual(self.count("device/deploy"),1)
         s = Seeed(self.path)
         s.offer(b"one","info",NOW)
         self.assertEqual(self.count("page"),1)
-        self.assertEqual(self.count("device/down_link"),2)
+        self.assertEqual(self.count("device/deploy"),2)
         Seeed(self.path).offer(b"one","info",NOW)
-        self.assertEqual(self.count("device/down_link"),2)
+        self.assertEqual(self.count("device/deploy"),2)
         s.offer(b"two","art",NOW)
-        self.assertEqual(self.count("playlist"),1)
+        self.assertEqual(self.count("playlist"),2)
         self.assertEqual(self.count("page"),2)
-        self.assertEqual(self.count("device/down_link"),3)
+        self.assertEqual(self.count("device/deploy"),3)
         self.assertEqual(s.status()["mode"],"art")
 
     def test_consent_target_change_and_stop(self):
@@ -136,6 +149,7 @@ class SeeedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.configure({**CONFIG,**invalid})
         s.configure(CONFIG)
+        self.admit_existing(s)
         self.mac = "11:22:33:44:55:66"
         s.offer(b"one","info",NOW)
         self.assertEqual(self.count("playlist"),0)
@@ -149,9 +163,10 @@ class SeeedTests(unittest.TestCase):
     def test_ambiguous_creation_never_repeated_automatically(self):
         s=Seeed(self.path)
         s.configure(CONFIG)
-        self.fail=V2+"playlist"
+        self.admit_existing(s)
+        self.failed_endpoint=V2+"playlist"
         s.offer(b"one","info",NOW)
-        self.fail=None
+        self.failed_endpoint=None
         s=Seeed(self.path)
         s.offer(b"one","info",NOW)
         self.assertEqual(self.count("playlist"),1)
@@ -175,6 +190,7 @@ class SeeedTests(unittest.TestCase):
     def test_read_only_diagnosis(self):
         s=Seeed(self.path)
         s.configure(CONFIG)
+        self.admit_existing(s)
         s.offer(b"one","info",NOW)
         before=s.path.read_bytes()
         with patch("seeed.request",return_value=[{"id":7,"device_name":"Frame","mac_address":MAC,
@@ -192,10 +208,11 @@ class SeeedTests(unittest.TestCase):
             self.assertNotIn(KEY,json.dumps(r))
             self.assertNotIn(MAC,json.dumps(r))
             restored.offer(b"one","info",NOW)
-            transport.assert_called_once_with(KEY,V2+"device/list")
+            self.assertEqual([call.args[1] for call in transport.call_args_list],
+                             [V2+"device/list","/api/v1/user/device/status/7"])
             self.assertEqual(s.path.read_bytes(),before)
 
-    def test_empty_catalog_surfaces_builtin_without_switching_info(self):
+    def test_empty_catalog_shows_status_without_demo_or_switching_info(self):
         app=App(self.path,OfflineSource())
         app.local_now=lambda:NOW
         app.cache["art_attempt"]=NOW.timestamp()
@@ -203,7 +220,7 @@ class SeeedTests(unittest.TestCase):
         state=app.snapshot()
         self.assertEqual(state["mode"],"info")
         self.assertEqual(state["status_errors"]["art_candidates"],"catalog_empty")
-        self.assertEqual(state["artwork"][0]["id"],"436526")
+        self.assertEqual(state["artwork"],[])
         self.assertEqual(state["frame_counts"]["report"],2)
         self.assertEqual(state["frame_counts"]["notice"],1)
         self.assertNotIn("sample",json.dumps(state))
@@ -212,14 +229,15 @@ class SeeedTests(unittest.TestCase):
         from hashlib import sha256
         s=Seeed(self.path)
         s.configure(CONFIG)
+        self.admit_existing(s)
         s.offer(b"old-png","info",NOW)
         s.data["sent_hash"]=sha256(b"old-png").hexdigest()
         s.save()
         migrated=Seeed(self.path)
         migrated.offer(b"old-png","info",NOW)
-        self.assertEqual(self.count("playlist"),1)
+        self.assertEqual(self.count("playlist"),2)
         self.assertEqual(self.count("page"),2)
-        self.assertEqual(self.count("device/down_link"),2)
+        self.assertEqual(self.count("device/deploy"),2)
         Seeed(self.path).offer(b"old-png","info",NOW)
         self.assertEqual(self.count("page"),2)
 
@@ -240,6 +258,7 @@ class SeeedTests(unittest.TestCase):
     def test_exact_active_owned_e6_playlist_is_refreshed_at_most_once_without_reupload(self):
         s=Seeed(self.path)
         s.configure(CONFIG)
+        self.admit_existing(s)
         s.offer(b"current","info",NOW)
         current=s.status()["page_id"]
         outgoing=[]
@@ -266,6 +285,7 @@ class SeeedTests(unittest.TestCase):
     def test_refuse_refresh_when_playlist_is_not_managed(self):
         s=Seeed(self.path)
         s.configure(CONFIG)
+        self.admit_existing(s)
         s.offer(b"current","info",NOW)
         current=s.status()["page_id"]
         def fake(key,endpoint,body=None,png=None):
@@ -280,7 +300,7 @@ class SeeedTests(unittest.TestCase):
             result=s.verify_playlist(refresh=True)
         self.assertFalse(result["active_playlist_matches"])
         self.assertFalse(result["refresh_dispatched"])
-        self.assertEqual(self.count("device/deploy"),0)
+        self.assertEqual(self.count("device/deploy"),1)
 
     def test_fresh_existing_page_rebind_then_two_slot_rotation(self):
         calls=[]
@@ -301,10 +321,13 @@ class SeeedTests(unittest.TestCase):
                 return {"id":next_page}
             if endpoint==V2+"playlist/upsert_pages":
                 active[body["playlist_id"]]=body["pages"][0]["id"]
+            if endpoint.startswith(V2+"playlist/pages?playlist_id="):
+                return {"pages":[{"id":active[int(endpoint.rsplit("=",1)[1])]}]}
             return True
         s=Seeed(self.path)
         with patch("seeed.request",side_effect=mock):
             s.configure(CONFIG)
+            self.admit_existing(s)
             s.offer(b"first","info",NOW)
             original=s.status()["page_id"]
             res=s.activate_playlist_rotation()
@@ -317,6 +340,7 @@ class SeeedTests(unittest.TestCase):
             s.offer(b"third","art",NOW)
             s.offer(b"third","art",NOW)
         self.assertEqual(created,[33,34])
-        self.assertEqual([body["playlist_id"] for ep,body,_ in calls if ep==V2+"device/down_link"],[33,34,33,34])
+        self.assertEqual([body["playlist_id"] for ep,body,_ in calls if ep==V2+"device/down_link"],[34])
+        self.assertEqual([body["pages"][0]["id"] for ep,body,_ in calls if ep==V2+"device/deploy"],[71,72,73])
         self.assertEqual(sum(ep=="/api/v1/oss/file/upload" for ep,_,_ in calls),3)
         self.assertEqual(len(active),2)
