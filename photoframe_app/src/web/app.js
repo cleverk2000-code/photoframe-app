@@ -43,6 +43,28 @@ function listArtworks(items,slots){
   el.appendChild(li);
  }
 }
+function renderTimeline(rows){
+ const root=$("timelineRows");root.replaceChildren();
+ for(const row of rows){
+  const item=document.createElement("div");item.className="timeline-row"+(row.current?" current-day":"");
+  const heading=document.createElement("strong");heading.textContent=row.label+(row.current?" · 오늘":"");
+  const bar=document.createElement("div");bar.className="timeline";bar.setAttribute("role","img");
+  const detail=document.createElement("p");detail.className="timeline-detail";
+  const labels=[];
+  for(const segment of row.segments){
+   const name=segment.mode==="art"?"명화":"알림장";
+   const label=segment.start+"–"+segment.end+" "+name+(segment.quiet?" 유지":"");
+   labels.push(label);
+   const block=document.createElement("span");block.className="timeline-segment "+segment.mode+(segment.quiet?" hold":"");
+   block.style.flexGrow=String(segment.minutes);block.title=label;
+   block.textContent=segment.minutes>=120?(segment.quiet?"유지":name):"";
+   bar.appendChild(block);
+  }
+  bar.setAttribute("aria-label",labels.join(", "));
+  detail.textContent=labels.join(" · ");
+  item.append(heading,bar,detail);root.appendChild(item);
+ }
+}
 function paint(){
  const c=state.settings;
  $("previewMode").textContent=modeName[state.published_mode]||"화면 준비 중";
@@ -51,9 +73,10 @@ function paint(){
  $("returnMode").textContent="지금 복귀하면 → "+modeName[state.scheduled_mode]+(state.quiet?" (야간 유지)":"");
  $("panelPublished").textContent=state.published_at?"마지막으로 준비한 화면 · "+time(state.published_at):"아직 준비한 화면이 없습니다.";
  document.querySelectorAll("[data-mode]").forEach(b=>{if(b.dataset.mode!=="auto")b.setAttribute("aria-pressed",String(state.mode===b.dataset.mode));});
- $("nextTime").textContent="다음 예약 전환  "+time(state.next_transition);
- $("dayLabel").textContent=(["토","일"].includes(new Intl.DateTimeFormat("ko-KR",{weekday:"short",timeZone:"Asia/Seoul"}).format(new Date(state.now)))?"주말":"평일")+" · 한국 시간";
- $("timelineLabels").replaceChildren(...[c.schedule.morning,state.art_start,state.art_end,c.schedule.quiet].map(v=>{let s=document.createElement("span");s.textContent=v;return s;}));
+ const nextDay=new Intl.DateTimeFormat("ko-KR",{weekday:"long",timeZone:"Asia/Seoul"}).format(new Date(state.next_transition));
+ $("nextTime").textContent="다음 예약 전환  "+nextDay+" "+time(state.next_transition);
+ $("dayLabel").textContent=new Intl.DateTimeFormat("ko-KR",{weekday:"long",timeZone:"Asia/Seoul"}).format(new Date(state.now))+" · 한국 시간";
+ renderTimeline(state.schedule_rows||[]);
  if(state.published_at&&oldPreview!==state.published_at){oldPreview=state.published_at;$("preview").src="api/preview.png?t="+encodeURIComponent(oldPreview);}
  listArtworks(state.artwork,state.slot_times);
  const wordsMode=c.words_provider==="cloudflare"?"Cloudflare":"GPT";

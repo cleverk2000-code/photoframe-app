@@ -8,7 +8,7 @@ from PIL import Image
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
-from control import DEFAULT_TIMES, DEFAULT, programmed, slots_today, next_transition, sync_plan
+from control import DEFAULT_TIMES, DEFAULT, programmed, slots_today, slot_index, next_transition, sync_plan, schedule_rows, validate_schedule
 from main import App, launch
 TZ=ZoneInfo("Asia/Seoul")
 def dt(h,m,day=16):return datetime(2026,12,day,h,m,tzinfo=TZ)
@@ -17,11 +17,58 @@ class FakeSource:
     def art_candidates(self,*args):return []
 class ControlTests(unittest.TestCase):
     def test_weekday_and_weekend_boundaries(self):
-        for now, expected in [(dt(7,0),("info",False)),(dt(9,0),("art",False)),(dt(17,30),("info",False)),(dt(22,0),("info",True)),(dt(18,0,19),("art",False)),(dt(18,30,19),("info",False))]:
-            self.assertEqual(programmed(now,DEFAULT_TIMES),expected)
+        for now, expected in [(dt(7,0),("info",False)),(dt(9,0),("art",False)),(dt(17,30),("info",False)),(dt(22,0),("info",True)),
+                              (dt(8,59,19),("info",False)),(dt(9,0,19),("art",False)),(dt(18,30,19),("art",False)),
+                              (dt(21,59,19),("art",False)),(dt(22,0,19),("art",True)),(dt(23,59,19),("art",True)),
+                              (dt(0,0,20),("art",True)),(dt(6,59,20),("art",True)),(dt(7,0,20),("art",False)),
+                              (dt(8,59,20),("art",False)),(dt(18,29,20),("art",False)),(dt(18,30,20),("info",False)),
+                              (dt(22,0,20),("info",True)),(dt(0,0,21),("info",True)),(dt(9,0,21),("art",False))]:
+            self.assertEqual(programmed(now,DEFAULT_TIMES),expected,now)
         self.assertEqual(len(slots_today(dt(12,0),DEFAULT_TIMES)),9)
-        self.assertEqual(len(slots_today(dt(12,0,19),DEFAULT_TIMES)),10)
+        sat=slots_today(dt(12,0,19),DEFAULT_TIMES)
+        sun=slots_today(dt(12,0,20),DEFAULT_TIMES)
+        self.assertEqual(sat,[dt(h,0,19) for h in range(9,22)])
+        self.assertEqual(sun,[dt(h,0,20) for h in range(7,19)])
+        self.assertEqual(slot_index(dt(23,0,19),DEFAULT_TIMES),12)
+        self.assertEqual(slot_index(dt(7,0,20),DEFAULT_TIMES),0)
+        self.assertEqual(slot_index(dt(18,0,20),DEFAULT_TIMES),11)
         self.assertEqual(next_transition(dt(21,0),DEFAULT_TIMES),dt(22,0))
+        self.assertEqual(next_transition(dt(18,30,19),DEFAULT_TIMES),dt(22,0,19))
+        self.assertEqual(next_transition(dt(23,59,19),DEFAULT_TIMES),dt(7,0,20))
+        self.assertEqual(next_transition(dt(7,0,20),DEFAULT_TIMES),dt(18,30,20))
+        self.assertEqual(next_transition(dt(18,30,20),DEFAULT_TIMES),dt(22,0,20))
+
+    def test_schedule_rows_and_saved_weekend_time_keys(self):
+        rows=schedule_rows(dt(10,0,19),DEFAULT_TIMES)
+        self.assertEqual([row["key"] for row in rows],["weekday","saturday","sunday"])
+        self.assertEqual([row["current"] for row in rows],[False,True,False])
+        for row in rows:self.assertEqual(sum(s["minutes"] for s in row["segments"]),1440)
+        sat,sun=rows[1]["segments"],rows[2]["segments"]
+        self.assertEqual([(x["start"],x["end"],x["mode"],x["quiet"]) for x in sat],
+                         [("00:00","07:00","info",True),("07:00","09:00","info",False),
+                          ("09:00","22:00","art",False),("22:00","24:00","art",True)])
+        self.assertEqual([(x["start"],x["end"],x["mode"],x["quiet"]) for x in sun],
+                         [("00:00","07:00","art",True),("07:00","18:30","art",False),
+                          ("18:30","22:00","info",False),("22:00","24:00","info",True)])
+        custom={**DEFAULT_TIMES,"weekend_start":"20:00","weekend_end":"08:30"}
+        validate_schedule(custom)
+        self.assertEqual(programmed(dt(19,59,19),custom),("info",False))
+        self.assertEqual(programmed(dt(20,0,19),custom),("art",False))
+        self.assertEqual(programmed(dt(8,30,20),custom),("info",False))
+        with self.assertRaises(ValueError):validate_schedule({**custom,"weekend_end":"23:00"})
+        with TemporaryDirectory() as tmp:
+            # The original schedule keys are still accepted on update.
+            (Path(tmp)/"settings.json").write_text(json.dumps({"schedule":custom}))
+            app=App(tmp,FakeSource())
+            self.assertEqual(app.cfg["schedule"],custom)
+            app.local_now=lambda:dt(23,0,19)
+            app.state["published_mode"]="art"
+            self.assertEqual(app.desired(),"art")
+            app.local_now=lambda:dt(6,30,20)
+            self.assertEqual(app.desired(),"art")
+            self.assertEqual(app.snapshot()["scheduled_mode"],"art")
+            self.assertTrue(app.snapshot()["quiet"])
+            self.assertTrue(app.snapshot()["schedule_rows"][2]["current"])
     def test_sync_window_and_overlap(self):
         c={**DEFAULT,"sync_enabled":True,"sync_button":"button.sync","sync_sensor":"sensor.sync"}
         idle={"state":"idle","attributes":{}}

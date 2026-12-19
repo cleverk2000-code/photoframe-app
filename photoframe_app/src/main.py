@@ -9,7 +9,7 @@ from urllib.parse import urlsplit,parse_qs
 
 from PIL import Image
 
-from control import DEFAULT,DEFAULT_TIMES,to_time,at,daily,programmed,next_transition,slot_index,slots_today,parse_ts,sync_plan,validate_schedule,weather_display,DAILY_WORD_COUNT
+from control import DEFAULT,DEFAULT_TIMES,to_time,at,daily,programmed,next_transition,slot_index,slots_today,schedule_rows,parse_ts,sync_plan,validate_schedule,weather_display,DAILY_WORD_COUNT
 from render import render_art,render_info,native_art_png
 from sources import Sources,merge_weather,weather_for_day
 from seeed import Seeed
@@ -83,7 +83,9 @@ class App:
         ov=self.state.get("override",{})
         expiry=parse_ts(ov.get("until"))
         if expiry and expiry>now and ov.get("mode") in ("art","info"):return ov["mode"]
-        if quiet:return self.state.get("published_mode") or mode
+        # Preserve the weekend art program across the overnight hold instead of
+        # inheriting an old information mode when the next daily list is prepared.
+        if quiet:return mode if mode=="art" else (self.state.get("published_mode") or mode)
         return mode
 
     def mode_change(self,mode):
@@ -175,6 +177,7 @@ class App:
                 "published_art_id":self.state.get("published_art_id"),
                 "next_transition":next_transition(now,self.cfg["schedule"]).isoformat(),"now":now.isoformat(),
                 "art_start":a.strftime("%H:%M"),"art_end":b.strftime("%H:%M"),"slot_times":[s.isoformat() for s in slots_today(now,self.cfg["schedule"])],
+                "schedule_rows":schedule_rows(now,self.cfg["schedule"]),
                 "artwork":self.cache.get("artworks",[]),"candidates":self.cache.get("candidates",[]),
                 "words":self.cache.get("words",[])[:DAILY_WORD_COUNT],"working":self.work_running,
                 "sync":self.state.get("sync",{}),"status_errors":dict(self.frame_errors),

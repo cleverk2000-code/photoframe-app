@@ -24,6 +24,7 @@ jobs:
           PYTHONPATH=photoframe_app/src python -m unittest discover -s tests -v
           node --check photoframe_app/src/web/app.js
           node tests/test_art_links.js
+          node tests/test_schedule_ui.js
       - run: docker build --pull -t photoframe-ha:ci-${{ github.sha }} photoframe_app
       - name: Smoke-test app image and private panel
         run: |

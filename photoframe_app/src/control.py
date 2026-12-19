@@ -23,22 +23,59 @@ def at(day, value, tz):
     return datetime.combine(day, to_time(value), tzinfo=tz)
 
 def daily(now, schedule):
-    k = "weekend" if now.weekday()>=5 else "weekday"
-    return [at(now.date(),schedule[a],now.tzinfo) for a in ("morning",k+"_start",k+"_end","quiet")]
+    """Wake, first daily artwork slot, last slot boundary, and quiet start.
+    Saturday keeps art at the quiet boundary; Sunday resumes art at wake.
+    The saved weekend start/end keys remain compatible with existing settings.
+    """
+    m=at(now.date(),schedule["morning"],now.tzinfo)
+    q=at(now.date(),schedule["quiet"],now.tzinfo)
+    if now.weekday()==5:
+        return [m,at(now.date(),schedule["weekend_start"],now.tzinfo),q,q]
+    if now.weekday()==6:
+        return [m,m,at(now.date(),schedule["weekend_end"],now.tzinfo),q]
+    return [m,at(now.date(),schedule["weekday_start"],now.tzinfo),
+            at(now.date(),schedule["weekday_end"],now.tzinfo),q]
 
 def programmed(now, schedule):
     m,a,b,q=daily(now,schedule)
-    return ("art" if a<=now<b else "info", not m<=now<q)
+    # The weekend art period crosses midnight without a mode transition.
+    if now.weekday()==5:art=now>=a
+    elif now.weekday()==6:art=now<b
+    else:art=a<=now<b
+    return ("art" if art else "info", not m<=now<q)
 
 def next_transition(now,schedule):
-    for t in (*daily(now,schedule),*daily(now+timedelta(days=1),schedule)):
+    boundaries=sorted(set((*daily(now,schedule),*daily(now+timedelta(days=1),schedule))))
+    for t in boundaries:
         if t>now:return t
     raise AssertionError("missing next transition")
 
 def slot_index(now,schedule):
     _,a,_,_=daily(now,schedule)
     first=(a.hour*60+a.minute)//60
-    return max(0,now.hour-first)
+    index=max(0,now.hour-first)
+    # Holding Saturday's final artwork overnight must not wrap to the first.
+    if now.weekday()==5:
+        index=min(index,len(slots_today(now,schedule))-1)
+    return index
+
+def schedule_rows(now,schedule):
+    """Build the UI from the exact same timetable used by the scheduler."""
+    midnight=now.replace(hour=0,minute=0,second=0,microsecond=0)
+    monday=midnight-timedelta(days=now.weekday())
+    rows=[]
+    for offset,key,label in ((0,"weekday","평일"),(5,"saturday","토요일"),(6,"sunday","일요일")):
+        day=monday+timedelta(days=offset)
+        end=day+timedelta(days=1)
+        bounds=sorted(set([day,*daily(day,schedule),end]))
+        segments=[]
+        for start,stop in zip(bounds,bounds[1:]):
+            mode,quiet=programmed(start,schedule)
+            segments.append({"start":start.strftime("%H:%M"),"end":"24:00" if stop==end else stop.strftime("%H:%M"),
+                             "minutes":int((stop-start).total_seconds()/60),"mode":mode,"quiet":quiet})
+        current=(now.weekday()<5 if offset==0 else now.weekday()==offset)
+        rows.append({"key":key,"label":label,"current":current,"segments":segments})
+    return rows
 
 def slots_today(now,schedule):
     _,a,b,_=daily(now,schedule)
@@ -80,10 +117,13 @@ def sync_plan(now,c,state,observed):
 
 def validate_schedule(sc):
     for k in DEFAULT_TIMES:to_time(sc[k])
-    for k in ("weekday","weekend"):
-        keys=("morning",k+"_start",k+"_end","quiet")
+    # Saturday starts and Sunday ends on different days, so neither needs
+    # to precede the other by clock time. Both are within the daytime window.
+    for keys in (("morning","weekday_start","weekday_end","quiet"),
+                 ("morning","weekend_start","quiet"),
+                 ("morning","weekend_end","quiet")):
         bounds=[to_time(sc[v]) for v in keys]
-        if any(a>=b for a,b in zip(bounds,bounds[1:])):raise ValueError("아침 → 명화 시작 → 명화 종료 → 야간 순서로 시간을 설정하세요.")
+        if any(a>=b for a,b in zip(bounds,bounds[1:])):raise ValueError("평일 명화 시간과 토요일 시작·일요일 종료는 아침과 야간 사이로 설정하세요.")
 
 def weather_display(now):
     kst=now.astimezone(ZoneInfo("Asia/Seoul"))
