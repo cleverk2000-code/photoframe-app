@@ -49,7 +49,7 @@ class ChicagoTest(unittest.TestCase):
             self.assertIsNone(local_image({'id':'../etc/passwd','image_url':'no'}))
 
     def test_daily_and_manual_ingress_in_quiet_or_info_no_publish(self):
-        for hour,day,count in [(23,16,9),(0,17,9),(19,19,10)]:
+        for hour,day,count in [(23,16,9),(0,17,9),(19,20,12)]:
             with self.subTest(hour=hour), TemporaryDirectory() as folder, patch.dict(os.environ,{"PHOTOFRAME_DEV":"1"}):
                 app=App(folder)
                 now=clock(day,hour)

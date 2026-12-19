@@ -69,6 +69,45 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(app.snapshot()["scheduled_mode"],"art")
             self.assertTrue(app.snapshot()["quiet"])
             self.assertTrue(app.snapshot()["schedule_rows"][2]["current"])
+    def test_weekend_panel_retains_last_art_overnight_and_returns_sunday(self):
+        class WeekendSource(FakeSource):
+            day=19
+            def art_candidates(self,*args):
+                return [{"id":f"{self.day}-{i}","title":f"Artwork {self.day}-{i}","artist":"Fixture","image_url":f"fixture-{self.day}-{i}"} for i in range(16)]
+            def art_select(self,candidates,count,cloud,recent,*,ai_crop=True):
+                return candidates[:count]
+            def art_image(self,item):
+                buf=BytesIO()
+                Image.new("RGB",(200,400),"red" if self.day==19 else "blue").save(buf,format="JPEG")
+                return buf.getvalue()
+        with TemporaryDirectory() as folder, patch.dict(os.environ,{"PHOTOFRAME_DEV":"1"}):
+            source=WeekendSource()
+            app=App(folder,source)
+            def tick_at(instant):
+                source.day=instant.day
+                app.local_now=lambda:instant
+                app.tick()
+                return app.snapshot()
+            sat=tick_at(dt(21,0,19))
+            self.assertEqual(sat["published_mode"],"art")
+            self.assertEqual(sat["published_art_id"],"19-12")
+            self.assertEqual(len(sat["artwork"]),13)
+            old_png=app.frames["panel"]
+            for night in (dt(22,0,19),dt(23,59,19),dt(0,0,20),dt(6,59,20)):
+                state=tick_at(night)
+                self.assertEqual(state["mode"],"art")
+                self.assertTrue(state["quiet"])
+                self.assertEqual(state["published_art_id"],"19-12")
+                self.assertEqual(app.frames["panel"],old_png)
+            sunday=tick_at(dt(7,0,20))
+            self.assertEqual(sunday["published_art_id"],"20-0")
+            self.assertEqual(len(sunday["artwork"]),12)
+            self.assertNotEqual(app.frames["panel"],old_png)
+            self.assertEqual(tick_at(dt(18,0,20))["published_art_id"],"20-11")
+            evening=tick_at(dt(18,30,20))
+            self.assertEqual(evening["published_mode"],"info")
+            self.assertIsNone(evening["published_art_id"])
+
     def test_sync_window_and_overlap(self):
         c={**DEFAULT,"sync_enabled":True,"sync_button":"button.sync","sync_sensor":"sensor.sync"}
         idle={"state":"idle","attributes":{}}
