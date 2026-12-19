@@ -69,6 +69,45 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(app.snapshot()["scheduled_mode"],"art")
             self.assertTrue(app.snapshot()["quiet"])
             self.assertTrue(app.snapshot()["schedule_rows"][2]["current"])
+    def test_saturday_can_start_at_morning_and_save_through_http(self):
+        custom={**DEFAULT_TIMES,"weekend_start":DEFAULT_TIMES["morning"]}
+        validate_schedule(custom)
+        for bad in ("06:59","22:00"):
+            with self.assertRaises(ValueError):validate_schedule({**custom,"weekend_start":bad})
+        self.assertEqual(programmed(dt(6,59,19),custom),("info",True))
+        self.assertEqual(programmed(dt(7,0,19),custom),("art",False))
+        self.assertEqual(programmed(dt(8,59,19),custom),("art",False))
+        self.assertEqual(slots_today(dt(12,0,19),custom),[dt(h,0,19) for h in range(7,22)])
+        self.assertEqual(slot_index(dt(23,0,19),custom),14)
+        self.assertEqual(next_transition(dt(6,59,19),custom),dt(7,0,19))
+        self.assertEqual(next_transition(dt(7,0,19),custom),dt(22,0,19))
+        self.assertEqual(programmed(dt(18,29,20),custom),("art",False))
+        self.assertEqual(programmed(dt(18,30,20),custom),("info",False))
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"PHOTOFRAME_DEV":"1"}):
+            app=App(tmp,FakeSource())
+            app.local_now=lambda:dt(8,0,19)
+            server=launch(app,"127.0.0.1",0,False)
+            try:
+                origin=f"http://127.0.0.1:{server.server_port}"
+                def get_state():
+                    with urlopen(origin+"/api/state",timeout=3) as response:return json.load(response)
+                token=get_state()["session"]
+                def save(value):
+                    req=Request(origin+"/api/config",data=json.dumps({"schedule":{"weekend_start":value}}).encode(),headers={"Content-Type":"application/json","X-PhotoFrame-Request":token})
+                    with urlopen(req,timeout=3) as response:return json.load(response)
+                self.assertTrue(save("07:00")["ok"])
+                state=get_state()
+                self.assertEqual(state["settings"]["schedule"],custom)
+                self.assertEqual(state["scheduled_mode"],"art")
+                self.assertEqual([(x["start"],x["end"],x["mode"],x["quiet"]) for x in state["schedule_rows"][1]["segments"]],
+                                 [("00:00","07:00","info",True),("07:00","22:00","art",False),("22:00","24:00","art",True)])
+                with self.assertRaises(HTTPError) as exc:save("06:59")
+                self.assertEqual(exc.exception.code,400)
+                self.assertEqual(get_state()["settings"]["schedule"],custom)
+                self.assertEqual(App(tmp,FakeSource()).cfg["schedule"],custom)
+            finally:
+                server.shutdown();server.server_close()
+
     def test_weekend_panel_retains_last_art_overnight_and_returns_sunday(self):
         class WeekendSource(FakeSource):
             day=19

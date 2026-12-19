@@ -117,13 +117,16 @@ def sync_plan(now,c,state,observed):
 
 def validate_schedule(sc):
     for k in DEFAULT_TIMES:to_time(sc[k])
-    # Saturday starts and Sunday ends on different days, so neither needs
-    # to precede the other by clock time. Both are within the daytime window.
+    # Saturday can begin at the exact wake boundary: no information interval
+    # is necessary. Sunday ends on a separate day; keep its existing bounds.
+    morning=to_time(sc["morning"])
+    quiet=to_time(sc["quiet"])
+    if not morning<=to_time(sc["weekend_start"])<quiet:
+        raise ValueError("토요일 명화 시작은 아침 갱신 재개와 같거나 이후, 야간 갱신 중단 이전으로 설정하세요.")
     for keys in (("morning","weekday_start","weekday_end","quiet"),
-                 ("morning","weekend_start","quiet"),
                  ("morning","weekend_end","quiet")):
         bounds=[to_time(sc[v]) for v in keys]
-        if any(a>=b for a,b in zip(bounds,bounds[1:])):raise ValueError("평일 명화 시간과 토요일 시작·일요일 종료는 아침과 야간 사이로 설정하세요.")
+        if any(a>=b for a,b in zip(bounds,bounds[1:])):raise ValueError("평일 명화 시간과 일요일 종료는 아침과 야간 사이로 설정하세요.")
 
 def weather_display(now):
     kst=now.astimezone(ZoneInfo("Asia/Seoul"))

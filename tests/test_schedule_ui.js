@@ -34,6 +34,15 @@ assert.equal(sat.children[1].children[3].className,"timeline-segment art hold");
 assert.match(sat.children[2].textContent,/22:00–24:00 명화 유지/);
 assert.match(sun.children[1].attrs["aria-label"],/18:30–22:00 알림장/);
 assert.equal(sun.children[1].children[0].className,"timeline-segment art hold");
+context.renderTimeline([{key:"saturday",label:"토요일",current:true,segments:[
+ {start:"00:00",end:"07:00",minutes:420,mode:"info",quiet:true},
+ {start:"07:00",end:"22:00",minutes:900,mode:"art",quiet:false},
+ {start:"22:00",end:"24:00",minutes:120,mode:"art",quiet:true}
+]}]);
+assert.equal(root.children[0].children[1].children.length,3);
+assert.equal(root.children[0].children[1].children[1].style.flexGrow,"900");
+assert.match(root.children[0].children[2].textContent,/07:00–22:00 명화/);
+assert.doesNotMatch(root.children[0].children[2].textContent,/07:00–09:00 알림장/);
 context.renderTimeline([]);
 assert.equal(root.children.length,0);
 console.log("Weekend timeline rendering passed.");

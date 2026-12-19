@@ -4,7 +4,7 @@ const modeName={art:"명화 모드",info:"알림장 모드"};
 const defaults={morning:"07:00",weekday_start:"09:00",weekday_end:"17:30",weekend_start:"09:00",weekend_end:"18:30",quiet:"22:00"};
 let state=null, didFill=false, active="control", oldPreview=null;
 function time(x){return x? new Intl.DateTimeFormat("ko-KR",{timeZone:"Asia/Seoul",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(new Date(x)):"—";}
-function say(s,error=false){$("message").textContent=s;$("message").classList.toggle("error",error);}
+function say(s,error=false){const target=(active==="schedule"&&$("scheduleMessage"))||$("message");target.textContent=s;target.classList.toggle("error",error);}
 function nav(page){say("");active=page;document.querySelectorAll("main>section").forEach(x=>x.hidden=x.id!==page);document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x.dataset.page===page));$("pageTitle").textContent=({"control":"화면 제어","schedule":"표시 스케줄","art":"오늘의 명화","kids":"키즈노트","settings":"앱 설정"})[page];}
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>nav(b.dataset.page));
 function fields(id,values){const f=$(id);for(const [key,value] of Object.entries(values)){const el=f.elements.namedItem(key);if(!el)continue;if(el.type==="checkbox")el.checked=Boolean(value);else if(value!==undefined&&value!==null)el.value=value;}}
