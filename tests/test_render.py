@@ -66,7 +66,7 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(im.getpixel((550,208)), WHITE)
 
     def test_large_periods_fit_with_all_seven_days(self):
-        from render import _label, _info_glyph_mask, _short, _font
+        from render import _fit_info
         now = datetime(2026, 12, 20, 15, tzinfo=ZoneInfo("Asia/Seoul"))
         conditions = ("sunny", "partlycloudy", "rainy", "snowy", "cloudy", "알 수 없는 긴 기상 정보")
         for condition in conditions:
@@ -75,24 +75,49 @@ class FrameTests(unittest.TestCase):
             weather = {"am": period, "pm": dict(period, temp=40), "high": 40, "low": -30,
                        "days": [{"date": (now.date()+timedelta(days=i)).isoformat(),
                                  "high": -12, "low": -30, "condition": "partlycloudy"} for i in range(7)]}
-            with patch("render._label", wraps=_label) as label:
+            draws = []
+            from PIL import ImageChops
+            def record(draw, box, value, size, **options):
+                check = Image.new("RGB", SIZE, WHITE)
+                result = _fit_info(ImageDraw.Draw(check), box, value, size, **options)
+                ink = ImageChops.difference(check, Image.new("RGB", SIZE, WHITE)).getbbox()
+                if ink:
+                    self.assertTrue(all(a <= b for a,b in zip(box[:2], ink[:2])))
+                    self.assertTrue(all(a <= b for a,b in zip(ink[2:], box[2:])))
+                    draws.append((box, value, ink))
+                return _fit_info(draw, box, value, size, **options)
+            with patch("render._fit_info", side_effect=record):
                 im = read_png(render_info({"weather": weather}, {}, now))
             self.assertEqual(im.size, SIZE)
-            self.assertEqual(sum(c.args[3] == "-12°/-30°" for c in label.call_args_list), 7)
+            self.assertEqual(sum(value == "-12°/-30°" for box, value, ink in draws), 7)
             self.assertEqual(im.getpixel((487,382)), (0,0,0))
-            for c in label.call_args_list:
-                x, y, value, size = c.args[1:5]
-                if 263 <= y <= 367 and "anchor" in c.kwargs:
-                    value = _short(value, _font(size, True), c.kwargs["maxw"])
-                    mask, a, b = _info_glyph_mask(value, size, True, c.kwargs["anchor"])
-                    bounds = mask.getbbox()
-                    if bounds is None:
-                        continue
-                    lx, ly, rx, ry = bounds
-                    self.assertGreaterEqual(x+a+lx, 487 if x < 633 else 634)
-                    self.assertLessEqual(x+a+rx, 633 if x < 633 else 779)
-                    self.assertGreaterEqual(y+b+ly, 263)
-                    self.assertLess(y+b+ry, 382)
+            for box, value, ink in draws:
+                if box[1] >= 263 and box[3] <= 382:
+                    self.assertTrue((487 <= ink[0] < ink[2] <= 633) or (634 <= ink[0] < ink[2] <= 779))
+
+    def test_large_supply_aligns_both_child_boxes_and_fits_long_text(self):
+        from PIL import ImageChops
+        now = datetime(2026, 8, 31, 23, tzinfo=ZoneInfo("Asia/Seoul"))
+        for supplied in (True, False):
+            data = {
+                "words": [{"word": "extraordinary", "definition": "A very long multiline definition for testing." * 12}] * 4,
+                "children": [
+                    {"name": "첫째", "supply": "준비물 가나다 " * 12 if supplied else "",
+                     "due": "9월 1일", "report": "긴 문장 다음 일정 " * 12, "notice": "공지입니다 " * 30},
+                    {"name": "둘째", "supply": "준비물 적어 주세요" if supplied else "",
+                     "due": "9월 2일", "report": "요약", "notice": "공지입니다 " * 30},
+                ],
+            }
+            im = read_png(render_info(data, {}, now))
+            for y in (268,367):
+                supply = im.crop((203, y+3, 451, y+31))
+                bounds = ImageChops.difference(supply, Image.new("RGB", supply.size, WHITE)).getbbox()
+                self.assertIsNotNone(bounds)
+                self.assertLessEqual(abs(bounds[1]-(28-bounds[3])), 1)
+                self.assertEqual(im.getpixel((35,y+34)), (0,0,0))
+                self.assertTrue(all(im.getpixel((x,y+35)) == WHITE for x in range(35,450)))
+            self.assertEqual(im.getpixel((550,198)), E1002_BLUE)
+            self.assertEqual(im.getpixel((499,219)), E1002_YELLOW)
 
     def test_glyphs_are_binary_and_used_for_both_modes(self):
         from render import _info_glyph_mask, _label
@@ -182,12 +207,12 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(native_art_png(wire),wire)
 
     def test_weather_header_uses_literal_tomorrow_korean_label(self):
-        from render import _label
+        from render import _fit_info
         for h, expected in ((21,"오늘 날씨"),(22,"※내일날씨"),(23,"※내일날씨"),(0,"오늘 날씨")):
             now=datetime(2026,12,16,h,tzinfo=ZoneInfo("Asia/Seoul"))
-            with patch("render._label",wraps=_label) as label:
+            with patch("render._fit_info",wraps=_fit_info) as label:
                 render_info({}, {}, now)
-                strings=[call.args[3] for call in label.call_args_list]
+                strings=[call.args[2] for call in label.call_args_list]
             self.assertIn(expected,strings)
             self.assertNotIn("※내일날씨" if h in (0,21) else "오늘 날씨",strings)
 

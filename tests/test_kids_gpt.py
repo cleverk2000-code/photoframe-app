@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from PIL import Image
 from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
 from main import App,launch
-from render import _label,render_info
+from render import _fit_info,render_info
 
 KST=ZoneInfo("Asia/Seoul")
 NOW=datetime(2026,12,17,6,30,tzinfo=KST)
@@ -112,19 +112,18 @@ class KidsGPT(unittest.TestCase):
         self.assertFalse(self.app.kids_approved)
 
 class WordBaseline(unittest.TestCase):
-    def test_same_line_words_and_definitions_share_font_baseline(self):
+    def test_same_line_words_and_definitions_share_row_center(self):
         words=[{"word":"glide","definition":"to move smoothly and quietly"},
                {"word":"young","definition":"not old"},
                {"word":"quickly","definition":"with great speed"},
                {"word":"float","definition":"to stay on top of water"}]
-        with patch("render._label",wraps=_label) as labels:
+        with patch("render._fit_info",wraps=_fit_info) as labels:
             render_info({"words":words},{},NOW)
-        lines={call.args[3]:call for call in labels.call_args_list if call.args[3] in
+        lines={call.args[2]:call for call in labels.call_args_list if call.args[2] in
                {part for row in words for part in row.values()}}
         for row in words:
             word,definition=lines[row["word"]],lines[row["definition"]]
-            self.assertEqual(word.args[2],definition.args[2])
-            self.assertEqual(word.kwargs["anchor"],"ls")
-            self.assertEqual(definition.kwargs["anchor"],"ls")
-            self.assertEqual(word.args[1],23)
-            self.assertEqual(definition.args[1],163)
+            word_box, definition_box = word.args[1], definition.args[1]
+            self.assertEqual(word_box[1]+word_box[3], definition_box[1]+definition_box[3])
+            self.assertEqual(word_box[0],23)
+            self.assertEqual(definition_box[0],163)

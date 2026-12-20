@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from main import App
-from render import render_info,_label,E1002_BLUE,E1002_YELLOW
+from render import render_info,_fit_info,E1002_BLUE,E1002_YELLOW
 from sources import KST,Sources,apparent_temperature,merge_weather,weather_for_day,OPEN_METEO,SourceError
 
 
@@ -99,7 +99,7 @@ class WeatherMetricsTests(TestCase):
             app.cfg["weather_entity"]="weather.home"
             for i,now in enumerate(hours):
                 app.local_now=lambda now=now:now
-                with patch("sources._now",return_value=now),patch("render._label",wraps=_label) as label:
+                with patch("sources._now",return_value=now),patch("render._fit_info",wraps=_fit_info) as label:
                     app.tick()
                 frame=app.frames["panel"]
                 with Image.open(io.BytesIO(frame)) as im:
@@ -108,7 +108,7 @@ class WeatherMetricsTests(TestCase):
                         self.assertEqual(im.getpixel((350,y)),E1002_BLUE)
                         self.assertEqual(im.getpixel((502,y+175)),E1002_YELLOW)
                 expected_rain="강수 20% · 습도 70%" if i==0 else "강수 30% · 습도 78%"
-                messages=[call.args[3] for call in label.call_args_list]
+                messages=[call.args[2] for call in label.call_args_list]
                 self.assertIn(expected_rain,messages)
                 self.assertIn("강수 0% · 습도 60%" if i==0 else "강수 60% · 습도 47%",messages)
                 self.assertIn("※내일날씨" if i==1 else "오늘 날씨",messages)
@@ -120,9 +120,9 @@ class WeatherMetricsTests(TestCase):
     def test_mocked_panel_does_not_turn_missing_metrics_into_zero(self):
         ts=datetime(2026,12,17,8,tzinfo=KST)
         weather={"weather":{"date":"2026-12-17","am":{"temp":1,"humidity":91},"pm":{"temp":8,"rain":0}}}
-        with patch("render._label",wraps=_label) as l:
+        with patch("render._fit_info",wraps=_fit_info) as l:
             render_info(weather,{},ts)
-        messages=[x.args[3] for x in l.call_args_list]
+        messages=[x.args[2] for x in l.call_args_list]
         self.assertIn("강수 – · 습도 91%",messages)
         self.assertIn("강수 0% · 습도 –",messages)
         self.assertIn("체감 –",messages)
@@ -130,14 +130,14 @@ class WeatherMetricsTests(TestCase):
     def test_fourth_word_renders_and_legacy_cache_upgrades_before_7am(self):
         words=[{"word":word,"definition":"An easy example."} for word in ("first","second","third","fourth")]
         now=datetime(2026,12,17,0,1,tzinfo=KST)
-        with patch("render._label",wraps=_label) as label:
+        with patch("render._fit_info",wraps=_fit_info) as label:
             png=render_info({"words":words+[{"word":"fifth","definition":"Must not appear."}]},{},now)
         self.assertEqual(Image.open(io.BytesIO(png)).size,(800,480))
-        hits={x.args[3]:x.args[2] for x in label.call_args_list}
-        fourth=next(x for x in label.call_args_list if x.args[3]=="fourth")
-        first=next(x for x in label.call_args_list if x.args[3]=="first")
-        self.assertEqual(fourth.args[2]-first.args[2],117)
-        self.assertEqual(fourth.kwargs["anchor"],"ls")
+        hits={x.args[2]:x.args[1] for x in label.call_args_list}
+        fourth=next(x for x in label.call_args_list if x.args[2]=="fourth")
+        first=next(x for x in label.call_args_list if x.args[2]=="first")
+        self.assertEqual(fourth.args[1][1]-first.args[1][1],117)
+        self.assertEqual(fourth.args[1][0],first.args[1][0])
         self.assertNotIn("fifth",hits)
         with TemporaryDirectory() as tmp:
             (Path(tmp)/"content.json").write_text(json.dumps({"words":words[:3],"word_day":now.date().isoformat(),

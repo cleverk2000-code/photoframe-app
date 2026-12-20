@@ -168,6 +168,29 @@ def _label(draw, x, y, text, size, *, bold=False, color=BLACK, anchor="lt", maxw
             draw.text((x, y), text, font=font, fill=color, anchor=anchor)
 
 
+def _fit_info(draw, box, value, maximum, *, minimum=11, bold=True, align="left", color=E1002_BLACK):
+    """Fit actual native ink and center it vertically inside existing cell bounds."""
+    left, top, right, bottom = box
+    text = _clean(value)
+    if not text:
+        return
+    for size in range(maximum, minimum-1, -1):
+        candidate = text if size != minimum else _short(text, _font(size, bold), right-left-2)
+        if not candidate or _width(candidate, _font(size, bold)) > right-left:
+            continue
+        mask, _, _ = _info_glyph_mask(candidate, size, bold, "lt")
+        bounds = mask.getbbox()
+        if not bounds:
+            continue
+        ink = mask.crop(bounds)
+        if ink.width > right-left or ink.height > bottom-top:
+            continue
+        x = left if align == "left" else right-ink.width if align == "right" else left+(right-left-ink.width)//2
+        y = top+(bottom-top-ink.height)//2
+        draw.bitmap((x, y), ink, fill=color)
+        return size
+
+
 def _number(value, suffix):
     if isinstance(value, str):
         value = value.strip().removesuffix(suffix).strip()
@@ -242,10 +265,8 @@ def _draw_today(draw, x, y, number, color):
     regular = color == E1002_BLACK
     draw.rounded_rectangle((x-13, y-9, x+13, y+9), radius=3, outline=E1002_BLUE,
                            width=2, fill=E1002_BLUE if regular else None)
-    mask, _, _ = _info_glyph_mask(str(number), 14, True, "mt")
-    ink = mask.crop(mask.getbbox())
-    draw.bitmap((x-13+(27-ink.width)//2, y-9+(19-ink.height)//2), ink,
-                fill=WHITE if regular else color)
+    _fit_info(draw, (x-11, y-7, x+12, y+8), number, 19, align="center",
+              color=WHITE if regular else color)
 
 
 def _draw_weather_period(draw, left, right, top, label, period):
@@ -254,33 +275,33 @@ def _draw_weather_period(draw, left, right, top, label, period):
     x = left+width//2
     period = period if isinstance(period, dict) else {}
 
-    def text(xx, dy, value, size, anchor="mt"):
-        _label(draw, xx, top+dy, value, size, bold=True, anchor=anchor,
-               maxw=width-12, color=E1002_BLACK, native_info=True)
+    def text(dy1, dy2, value, max_size, minimum=11):
+        _fit_info(draw, (left+5, top+dy1, right-5, top+dy2), value, max_size,
+                  minimum=minimum, align="center")
 
-    text(x, 2, label, 18)
+    text(0, 22, label, 24)
     if not (period.get("condition") or _first(period, "temp", "temperature", "rain",
                                               "precipitation_probability", "humidity", "feels_like") is not None):
-        text(x, 45, "예보 없음", 16)
+        text(29, 67, "예보 없음", 21)
         return
     mode, desc = _condition(period.get("condition"))
     temp = _number(_first(period, "temp", "temperature"), "°")
     rain = _number(_first(period, "rain", "precipitation_probability"), "%")
     humidity = _number(period.get("humidity"), "%")
-    feels_like = period.get("feels_like")
-    feels = _number(feels_like, "°")
+    feels = _number(period.get("feels_like"), "°")
     approx = "약 " if feels != "–" and period.get("feels_estimate") is True else ""
     icon_space = 65 if mode else 0
-    size = next((v for v in range(42, 23, -1) if _width(temp, _font(v, True))+icon_space <= width-12), 24)
-    temp = _short(temp, _font(size, True), width-12-icon_space)
-    row_left = left + (width-_width(temp, _font(size, True))-icon_space+1)//2
+    size = next((v for v in range(50, 23, -1) if _width(temp, _font(v, True))+icon_space <= width-12), 24)
+    temp_width = _width(temp, _font(size, True))
+    row_left = left + (width-temp_width-icon_space+1)//2
     if mode:
         _icon(draw, row_left+30, top+(51 if mode == "part" else 45), mode, 2.10)
-    text(row_left+icon_space, 27, temp, size, "lt")
+    _fit_info(draw, (row_left+icon_space, top+23, row_left+icon_space+temp_width+1, top+68),
+              temp, size, minimum=24)
     if desc:
-        text(x, 70, desc, 16)
-    text(x, 88, f"강수 {rain} · 습도 {humidity}", 14)
-    text(x, 104, f"체감 {approx}{feels}", 14)
+        text(69, 85, desc, 21)
+    text(86, 101, f"강수 {rain} · 습도 {humidity}", 18)
+    text(102, 118, f"체감 {approx}{feels}", 18)
 
 
 def render_info(data: dict, settings: dict, now: datetime) -> bytes:
@@ -292,36 +313,35 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
     weather = data.get("weather")
     target_day,tomorrow = weather_display(now)
     weather = weather if isinstance(weather, dict) and weather.get("date",target_day.isoformat())==target_day.isoformat() else {}
-    def t(x, y, value, size, *, color=E1002_BLACK, **kw):
-        _label(d, x, y, value, size, color=color, native_info=True, **kw)
     def rule(x, y, x2, width=1, color=E1002_BLACK):
         d.line((x, y, x2, y), fill=color, width=width)
 
     # Match the weather rule without changing the text baseline.
     rule(22, 43, 463, 3, E1002_BLUE)
-    t(22, 20, "Today's Words", 24, bold=True)
-    t(463, 27, f"{now.month}월 {now.day}일 {WEEK[now.weekday()]}요일", 12, anchor="rt")
+    def f(box, value, size, **kw):
+        return _fit_info(d, box, value, size, **kw)
+
+    f((22, 15, 288, 41), "Today's Words", 30)
+    f((294, 16, 463, 41), f"{now.month}월 {now.day}일 {WEEK[now.weekday()]}요일", 17, align="right")
     if not words:
-        t(23, 87, "아직 영어 단어가 준비되지 않았습니다.", 14)
-    glyphs=[]
+        f((23, 73, 460, 105), "아직 영어 단어가 준비되지 않았습니다.", 19)
     for index,item in enumerate(words[:DAILY_WORD_COUNT]):
-        word=_short(_first(item,"word","term"),_font(21,True),130)
-        lines=_wrap(_first(item,"definition","meaning","meaning_en"),_font(13),299,2)
-        baseline=index*39
-        if word:glyphs.append((23,baseline,word,21,True,E1002_BLUE,130))
-        for n,phrase in enumerate(lines):
-            off=(-7+15*n) if len(lines)==2 else 0
-            glyphs.append((163,baseline+off,phrase,13,False,E1002_BLACK,299))
-    if glyphs:
-        span=[(baseline+_font(size,bold).getbbox(text,anchor="ls")[1],
-               baseline+_font(size,bold).getbbox(text,anchor="ls")[3])
-              for _,baseline,text,size,bold,_,_ in glyphs]
-        lo=min(a for a,_ in span)
-        hi=max(b for _,b in span)
-        origin=47+(216-47-(hi-lo))//2-lo
-        for index in range(1,min(len(words),DAILY_WORD_COUNT)):rule(22,origin+39*index-28,463)
-        for x,baseline,text,size,bold,color,maxw in glyphs:
-            t(x,origin+baseline,text,size,bold=bold,color=color,anchor="ls",maxw=maxw)
+        y = 49 + 39*index
+        if index:
+            rule(22, y, 463)
+        word = _first(item,"word","term")
+        value = _clean(_first(item,"definition","meaning","meaning_en"))
+        f((23, y+3, 154, y+36), word, 29, minimum=15, color=E1002_BLUE)
+        if value:
+            for size in range(19, 13, -1):
+                if _width(value, _font(size,True)) <= 298:
+                    f((163, y+3, 463, y+36), value, size, minimum=size)
+                    break
+                lines = _wrap(value, _font(size,True), 298, 2)
+                if len(lines)==2 and (not lines[-1].endswith("…") or size==14):
+                    for n, phrase in enumerate(lines):
+                        f((163, y+2+17*n, 463, y+19+17*n), phrase, size, minimum=14)
+                    break
 
     d.line((473, 20, 473, 204), fill=E1002_BLACK, width=1)
     location = _first(weather, "location") or _first(settings, "weather_location", "location_name")
@@ -330,12 +350,12 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
     rule(487, 218, 778, 3, E1002_YELLOW)
     temp_hi, temp_lo = _first(weather, "high", "temperature"), _first(weather, "low", "templow")
     pair = f"{_number(temp_hi, '°')} / {_number(temp_lo, '°')}" if temp_hi is not None or temp_lo is not None else ""
-    pair_width = min(90, _width(pair, _font(14, True)))
-    t(487, 231, weather_title, 22, bold=True, maxw=778-487-pair_width-8)
+    pair_width = min(105, _width(pair, _font(19, True))) if pair else 0
+    f((487, 224, 778-pair_width-8, 259), weather_title, 29)
     if pair:
-        t(778, 237, pair, 14, bold=True, anchor="rt", maxw=90)
+        f((778-pair_width, 224, 778, 259), pair, 19, align="right")
     if not weather:
-        t(487, 272, "날씨 정보 없음", 14)
+        f((487, 265, 778, 297), "날씨 정보 없음", 19)
     else:
         _dashes(d, 633, 265, 373, vertical=True)
         for left, right, label, key in ((487, 632, "오전", "am"), (634, 779, "오후", "pm")):
@@ -347,19 +367,18 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
             x = round(487 + (i + .5) * cell)
             hi = _number(_first(entry, "high", "temperature"), "°")
             lo = _number(_first(entry, "low", "templow"), "°")
-            t(x, 393, WEEK[day.weekday()], 14, bold=True, anchor="mt",
+            f((x-16, 388, x+17, 408), WEEK[day.weekday()], 19, align="center",
               color=E1002_RED if day.weekday() == 6 else E1002_BLUE if day.weekday() == 5 else E1002_BLACK)
             _icon(d, x, 423, _condition(entry.get("condition"))[0], 1.10)
             pair = f"{hi}/{lo}"
             pair_room = round(cell)-3
-            pair_size = next((v for v in range(13, 8, -1) if _width(pair, _font(v, True)) <= pair_room), 9)
-            t(x, 448, pair, pair_size, bold=True, anchor="mt", maxw=pair_room)
+            f((x-pair_room//2, 439, x+(pair_room+1)//2, 466), pair, 18, minimum=9, align="center")
 
     rule(22, 218, 463, 3, E1002_GREEN)
     d.rectangle((22, 237, 32, 248), fill=E1002_GREEN)
-    t(38, 232, "키즈노트 준비물 & 알림장", 20, bold=True)
+    f((38, 224, 463, 258), "키즈노트 준비물 & 알림장", 26)
     if not children:
-        t(24, 280, "키즈노트 동기화 대기 중", 14)
+        f((24, 262, 460, 296), "키즈노트 동기화 대기 중", 19)
     for i, child in enumerate(children[:2]):
         y = 268 + i * 99
         who = _clean(_first(child, "name", "display_name"), 16).strip("()")
@@ -371,22 +390,23 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
         urgent = due.casefold().startswith(("오늘", "today")) or due[:10] == now.date().isoformat()
         d.rounded_rectangle((22, y, 463, y+88), radius=4, outline=E1002_RED if urgent else E1002_BLACK, width=2)
         if who:
-            t(33, y+7, who, 17, bold=True, maxw=76)
-        t(114, y+11, due, 12, bold=True, color=E1002_RED if urgent else E1002_BLUE, maxw=84)
-        t(203, y+7, supply or "표시할 준비물 없음", 17 if supply else 13, bold=bool(supply), maxw=245)
+            f((33, y+4, 110, y+30), who, 22)
+        f((114, y+4, 198, y+30), due, 16, color=E1002_RED if urgent else E1002_BLUE)
+        f((203, y+4, 451, y+30), supply or "표시할 준비물 없음", 22 if supply else 18)
         rule(33, y+34, 451)
         for n, (key, heading) in enumerate((("report", "알림장 요약"), ("notice", "공지 요약"))):
             value = child.get(key)
             if isinstance(value, dict):
                 value = _first(value, "summary", "text", "title")
-            t(33, y+45+n*20, heading, 11, bold=True, color=E1002_BLUE if n else E1002_BLACK)
-            t(114, y+43+n*20, value or "–", 14, bold=True, maxw=337)
+            f((33, y+38+n*23, 111, y+61+n*23), heading, 15, color=E1002_BLUE if n else E1002_BLACK)
+            f((114, y+38+n*23, 451, y+61+n*23), value or "–", 20, minimum=14)
 
     rule(487, 43, 778, 3, E1002_RED)
-    t(487, 18, f"{now.month}월", 24, bold=True)
-    t(778, 25, f"{now.year}년", 12, anchor="rt")
+    f((487, 14, 650, 41), f"{now.month}월", 31)
+    f((660, 14, 778, 41), f"{now.year}년", 17, align="right")
     for i, day in enumerate("일월화수목금토"):
-        t(508+i*42, 54, day, 12, anchor="mt",
+        x = 508+i*42
+        f((x-17, 49, x+18, 73), day, 17, align="center",
           color=E1002_RED if i == 0 else E1002_BLUE if i == 6 else E1002_BLACK)
     holidays = {x for x in (data.get("holiday_dates") or []) if isinstance(x, str)}
     for row, week in enumerate(calendar.Calendar(6).monthdayscalendar(now.year, now.month)):
@@ -399,7 +419,7 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
             if number == now.day:
                 _draw_today(d, x, y+5, number, color)
             else:
-                t(x, y, number, 14, bold=True, anchor="mt", color=color)
+                f((x-19, y-5, x+20, y+16), number, 20, align="center", color=color)
     return _png(_quantized(im, False, INFO_PALETTE))
 
 
