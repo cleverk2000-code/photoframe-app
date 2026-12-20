@@ -230,16 +230,57 @@ def _forecast_days(rows, target):
     return sorted(found.items())[:7]
 
 
-def _ink_height(value, size, bold=False):
-    if not value: return 0
-    return _font(size,bold).getbbox(value,anchor="lt")[3]
-
-
 def _dashes(draw, x, y, end, *, vertical=False):
     """Make a pale separator using only native black and white pixels."""
     for at in range(y if vertical else x, end+1,4):
         line=(x,at,x,min(at+1,end)) if vertical else (at,y,min(at+1,end),y)
         draw.line(line,fill=E1002_BLACK,width=1)
+
+
+def _draw_today(draw, x, y, number, color):
+    """Center the ink, not the font metrics, in an equal-sized date badge."""
+    regular = color == E1002_BLACK
+    draw.rounded_rectangle((x-13, y-9, x+13, y+9), radius=3, outline=E1002_BLUE,
+                           width=2, fill=E1002_BLUE if regular else None)
+    mask, _, _ = _info_glyph_mask(str(number), 14, True, "mt")
+    ink = mask.crop(mask.getbbox())
+    draw.bitmap((x-13+(27-ink.width)//2, y-9+(19-ink.height)//2), ink,
+                fill=WHITE if regular else color)
+
+
+def _draw_weather_period(draw, left, right, top, label, period):
+    """Draw one 145px column; preserve separate rows for all secondary details."""
+    width = right-left
+    x = left+width//2
+    period = period if isinstance(period, dict) else {}
+
+    def text(xx, dy, value, size, anchor="mt"):
+        _label(draw, xx, top+dy, value, size, bold=True, anchor=anchor,
+               maxw=width-12, color=E1002_BLACK, native_info=True)
+
+    text(x, 2, label, 18)
+    if not (period.get("condition") or _first(period, "temp", "temperature", "rain",
+                                              "precipitation_probability", "humidity", "feels_like") is not None):
+        text(x, 45, "예보 없음", 16)
+        return
+    mode, desc = _condition(period.get("condition"))
+    temp = _number(_first(period, "temp", "temperature"), "°")
+    rain = _number(_first(period, "rain", "precipitation_probability"), "%")
+    humidity = _number(period.get("humidity"), "%")
+    feels_like = period.get("feels_like")
+    feels = _number(feels_like, "°")
+    approx = "약 " if feels != "–" and period.get("feels_estimate") is True else ""
+    icon_space = 65 if mode else 0
+    size = next((v for v in range(42, 23, -1) if _width(temp, _font(v, True))+icon_space <= width-12), 24)
+    temp = _short(temp, _font(size, True), width-12-icon_space)
+    row_left = left + (width-_width(temp, _font(size, True))-icon_space+1)//2
+    if mode:
+        _icon(draw, row_left+30, top+(51 if mode == "part" else 45), mode, 2.10)
+    text(row_left+icon_space, 27, temp, size, "lt")
+    if desc:
+        text(x, 70, desc, 16)
+    text(x, 88, f"강수 {rain} · 습도 {humidity}", 14)
+    text(x, 104, f"체감 {approx}{feels}", 14)
 
 
 def render_info(data: dict, settings: dict, now: datetime) -> bytes:
@@ -286,59 +327,35 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
     location = _first(weather, "location") or _first(settings, "weather_location", "location_name")
     weather_title = "※내일날씨" if tomorrow else "오늘 날씨"
     weather_title += f" · {_clean(location, 12)}" if location else ""
-    t(487, 20, weather_title, 16, bold=True, maxw=190)
+    rule(487, 218, 778, 3, E1002_YELLOW)
     temp_hi, temp_lo = _first(weather, "high", "temperature"), _first(weather, "low", "templow")
-    if temp_hi is not None or temp_lo is not None:
-        t(778, 25, f"{_number(temp_hi, '°')} / {_number(temp_lo, '°')}", 12, bold=True, anchor="rt")
-    rule(487, 43, 778, 3, E1002_YELLOW)
+    pair = f"{_number(temp_hi, '°')} / {_number(temp_lo, '°')}" if temp_hi is not None or temp_lo is not None else ""
+    pair_width = min(90, _width(pair, _font(14, True)))
+    t(487, 231, weather_title, 22, bold=True, maxw=778-487-pair_width-8)
+    if pair:
+        t(778, 237, pair, 14, bold=True, anchor="rt", maxw=90)
     if not weather:
-        t(487, 62, "날씨 정보 없음", 13)
+        t(487, 272, "날씨 정보 없음", 14)
     else:
-        _dashes(d,633,49,125,vertical=True)
-        for left,right,label,key in ((487,632,"오전","am"),(634,778,"오후","pm")):
-            x=(left+right)//2
-            period=weather.get(key)
-            period=period if isinstance(period,dict) else {}
-            if not (period.get("condition") or _first(period,"temp","temperature","rain","humidity","feels_like") is not None):
-                t(x,70,label,13,bold=True,anchor="mt")
-                t(x,92,"예보 없음",13,bold=True,anchor="mt")
-                continue
-            mode,desc=_condition(period.get("condition"))
-            temp=_number(_first(period,"temp","temperature"),"°")
-            rain=_number(_first(period,"rain","precipitation_probability"),"%")
-            humidity=_number(period.get("humidity"),"%")
-            feels=_number(period.get("feels_like"),"°")
-            estimated=period.get("feels_like") is not None and period.get("feels_estimate") is True
-            feels_line=f"체감 {'약 ' if estimated else ''}{feels}"
-            height=55+_ink_height(feels_line,12,True)
-            top=49+(125-49-height)//2
-            t(x,top,label,13,bold=True,anchor="mt")
-            temp_width=_width(temp,_font(21,True))
-            iw=34 if mode else 0
-            desc=_short(desc,_font(12,True),max(0,right-left-12-temp_width-iw-6)) if desc else ""
-            tw=iw+temp_width+(6+_width(desc,_font(12,True)) if desc else 0)
-            text_left=x-tw//2
-            if mode: _icon(d,text_left+13,top+28,mode,1.0)
-            t(text_left+iw,top+26,temp,21,bold=True,anchor="lm")
-            if desc: t(text_left+iw+temp_width+6,top+28,desc,12,bold=True,anchor="lm")
-            t(x,top+41,f"강수 {rain} · 습도 {humidity}",12,bold=True,anchor="mt",maxw=right-left-6)
-            t(x,top+55,feels_line,12,bold=True,anchor="mt",maxw=right-left-6)
-        _dashes(d,487,126,778)
-        days=_forecast_days(weather.get("days"),target_day)
-        for i,(day,entry) in enumerate(days):
-            cell=(778-487+1)/len(days)
-            x=round(487+(i+.5)*cell)
-            hi=_number(_first(entry,"high","temperature"),"°")
-            lo=_number(_first(entry,"low","templow"),"°")
-            pair=f"{hi}/{lo}"
-            top=127+(217-127-53-_ink_height(pair,11,True))//2
-            t(x,top,WEEK[day.weekday()],13,bold=True,anchor="mt",
-              color=E1002_RED if day.weekday()==6 else E1002_BLUE if day.weekday()==5 else E1002_BLACK)
-            _icon(d,x,top+32,_condition(entry.get("condition"))[0],.72)
-            t(x,top+53,pair,11,bold=True,anchor="mt",maxw=max(40,round(cell)-3))
+        _dashes(d, 633, 265, 373, vertical=True)
+        for left, right, label, key in ((487, 632, "오전", "am"), (634, 779, "오후", "pm")):
+            _draw_weather_period(d, left, right, 263, label, weather.get(key))
+        _dashes(d, 487, 382, 778)
+        days = _forecast_days(weather.get("days"), target_day)
+        for i, (day, entry) in enumerate(days):
+            cell = 292 / len(days)
+            x = round(487 + (i + .5) * cell)
+            hi = _number(_first(entry, "high", "temperature"), "°")
+            lo = _number(_first(entry, "low", "templow"), "°")
+            t(x, 393, WEEK[day.weekday()], 14, bold=True, anchor="mt",
+              color=E1002_RED if day.weekday() == 6 else E1002_BLUE if day.weekday() == 5 else E1002_BLACK)
+            _icon(d, x, 423, _condition(entry.get("condition"))[0], 1.10)
+            pair = f"{hi}/{lo}"
+            pair_room = round(cell)-3
+            pair_size = next((v for v in range(13, 8, -1) if _width(pair, _font(v, True)) <= pair_room), 9)
+            t(x, 448, pair, pair_size, bold=True, anchor="mt", maxw=pair_room)
 
     rule(22, 218, 463, 3, E1002_GREEN)
-    rule(487, 218, 778, 3, E1002_RED)
     d.rectangle((22, 237, 32, 248), fill=E1002_GREEN)
     t(38, 232, "키즈노트 준비물 & 알림장", 20, bold=True)
     if not children:
@@ -365,25 +382,24 @@ def render_info(data: dict, settings: dict, now: datetime) -> bytes:
             t(33, y+45+n*20, heading, 11, bold=True, color=E1002_BLUE if n else E1002_BLACK)
             t(114, y+43+n*20, value or "–", 14, bold=True, maxw=337)
 
-    t(487, 231, f"{now.month}월", 24, bold=True)
-    t(778, 239, f"{now.year}년", 12, anchor="rt")
+    rule(487, 43, 778, 3, E1002_RED)
+    t(487, 18, f"{now.month}월", 24, bold=True)
+    t(778, 25, f"{now.year}년", 12, anchor="rt")
     for i, day in enumerate("일월화수목금토"):
-        t(508+i*42, 275, day, 12, anchor="mt", color=E1002_RED if i == 0 else E1002_BLUE if i == 6 else E1002_BLACK)
-    holidays=set(x for x in (data.get("holiday_dates") or []) if isinstance(x,str))
+        t(508+i*42, 54, day, 12, anchor="mt",
+          color=E1002_RED if i == 0 else E1002_BLUE if i == 6 else E1002_BLACK)
+    holidays = {x for x in (data.get("holiday_dates") or []) if isinstance(x, str)}
     for row, week in enumerate(calendar.Calendar(6).monthdayscalendar(now.year, now.month)):
         for col, number in enumerate(week):
             if not number:
                 continue
-            x, y = 508+42*col, 299+28*row
-            is_holiday=date(now.year,now.month,number).isoformat() in holidays
-            color=E1002_RED if is_holiday or col==0 else E1002_BLUE if col==6 else E1002_BLACK
-            if number==now.day:
-                if color==E1002_BLACK:
-                    d.rounded_rectangle((x-13,y-2,x+13,y+20),radius=3,fill=E1002_BLUE)
-                    color=WHITE
-                else:
-                    d.rounded_rectangle((x-13,y-2,x+13,y+20),radius=3,outline=E1002_BLUE,width=2)
-            t(x, y, number, 15, bold=True, anchor="mt", color=color)
+            x, y = 508 + 42*col, 78 + 23*row
+            is_holiday = date(now.year, now.month, number).isoformat() in holidays
+            color = E1002_RED if is_holiday or col == 0 else E1002_BLUE if col == 6 else E1002_BLACK
+            if number == now.day:
+                _draw_today(d, x, y+5, number, color)
+            else:
+                t(x, y, number, 14, bold=True, anchor="mt", color=color)
     return _png(_quantized(im, False, INFO_PALETTE))
 
 

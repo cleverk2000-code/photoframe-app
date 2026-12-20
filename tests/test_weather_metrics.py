@@ -106,7 +106,7 @@ class WeatherMetricsTests(TestCase):
                     self.assertEqual((im.size,im.mode),((800,480),"RGB"))
                     for y in range(42,45):
                         self.assertEqual(im.getpixel((350,y)),E1002_BLUE)
-                        self.assertEqual(im.getpixel((502,y)),E1002_YELLOW)
+                        self.assertEqual(im.getpixel((502,y+175)),E1002_YELLOW)
                 expected_rain="강수 20% · 습도 70%" if i==0 else "강수 30% · 습도 78%"
                 messages=[call.args[3] for call in label.call_args_list]
                 self.assertIn(expected_rain,messages)

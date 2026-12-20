@@ -98,10 +98,10 @@ class LayoutCuration(unittest.TestCase):
         self.assertLessEqual({rgb for _,rgb in frame.getcolors(8)},set(INFO_PALETTE))
         colors=lambda im:{rgb for _,rgb in im.getcolors(8)}
         # 25 Dec 2026 is Friday, fourth row in this Sunday-first grid.
-        self.assertIn(E1002_RED, colors(frame.crop((702,383,735,408))))
-        self.assertNotIn(E1002_BLUE, colors(frame.crop((487,48,778,126))))
-        self.assertEqual([frame.getpixel((x,126)) for x in range(487,491)],[E1002_BLACK,E1002_BLACK,WHITE,WHITE])
+        self.assertIn(E1002_RED, colors(frame.crop((702,143,735,165))))
+        self.assertNotIn(E1002_BLUE, colors(frame.crop((487,263,778,382))))
+        self.assertEqual([frame.getpixel((x,382)) for x in range(487,491)],[E1002_BLACK,E1002_BLACK,WHITE,WHITE])
         christmas=NOW.replace(day=25,hour=10)
         selected=Image.open(io.BytesIO(render_info(expanded,{},christmas)))
-        both=colors(selected.crop((702,381,735,404)))
+        both=colors(selected.crop((702,143,735,165)))
         self.assertTrue({E1002_RED,E1002_BLUE}<=both)

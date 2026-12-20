@@ -1,7 +1,7 @@
 import io
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
 from pathlib import Path
@@ -41,13 +41,58 @@ class FrameTests(unittest.TestCase):
         self.assertNotEqual(panel.tobytes(), blank.tobytes())
         self.assertEqual(set(c for _,c in panel.getcolors(8)), set(INFO_PALETTE))
         self.assertEqual(panel.getpixel((30,44)), E1002_BLUE)
-        self.assertEqual(panel.getpixel((499,44)), E1002_YELLOW)
+        self.assertEqual(panel.getpixel((499,44)), E1002_RED)
         self.assertEqual(panel.getpixel((30,219)), E1002_GREEN)
-        self.assertEqual(panel.getpixel((499,219)), E1002_RED)
+        self.assertEqual(panel.getpixel((499,219)), E1002_YELLOW)
         for chip in (E1002_RED,E1002_YELLOW,E1002_BLUE,E1002_GREEN):
             self.assertGreaterEqual(dict((color,n) for n,color in panel.getcolors(8))[chip],450)
         encoded = Image.open(io.BytesIO(render_info(data, {}, now)))
         self.assertEqual(encoded.mode,"RGB")
+
+    def test_compact_six_week_calendar_centers_today_badge(self):
+        from render import E1002_BLACK, _draw_today
+        for number in range(1, 32):
+            for style in (E1002_BLACK, E1002_RED, E1002_BLUE):
+                im = Image.new("RGB", (35, 23), WHITE)
+                _draw_today(ImageDraw.Draw(im), 17, 11, number, style)
+                ink = WHITE if style == E1002_BLACK else style
+                coords = [(x, y) for y in range(5, 18) for x in range(7, 28) if im.getpixel((x, y)) == ink]
+                self.assertTrue(coords)
+                self.assertLessEqual(abs(min(x for x, _ in coords)+max(x for x, _ in coords)-34), 1)
+                self.assertLessEqual(abs(min(y for _, y in coords)+max(y for _, y in coords)-22), 1)
+        now = datetime(2026, 8, 31, 16, tzinfo=ZoneInfo("Asia/Seoul"))
+        im = read_png(render_info({}, {}, now))
+        self.assertEqual(im.getpixel((550,198)), E1002_BLUE)
+        self.assertEqual(im.getpixel((550,208)), WHITE)
+
+    def test_large_periods_fit_with_all_seven_days(self):
+        from render import _label, _info_glyph_mask, _short, _font
+        now = datetime(2026, 12, 20, 15, tzinfo=ZoneInfo("Asia/Seoul"))
+        conditions = ("sunny", "partlycloudy", "rainy", "snowy", "cloudy", "알 수 없는 긴 기상 정보")
+        for condition in conditions:
+            period = {"condition": condition, "temp": -30, "rain": 100, "humidity": 100,
+                      "feels_like": -38, "feels_estimate": True}
+            weather = {"am": period, "pm": dict(period, temp=40), "high": 40, "low": -30,
+                       "days": [{"date": (now.date()+timedelta(days=i)).isoformat(),
+                                 "high": -12, "low": -30, "condition": "partlycloudy"} for i in range(7)]}
+            with patch("render._label", wraps=_label) as label:
+                im = read_png(render_info({"weather": weather}, {}, now))
+            self.assertEqual(im.size, SIZE)
+            self.assertEqual(sum(c.args[3] == "-12°/-30°" for c in label.call_args_list), 7)
+            self.assertEqual(im.getpixel((487,382)), (0,0,0))
+            for c in label.call_args_list:
+                x, y, value, size = c.args[1:5]
+                if 263 <= y <= 367 and "anchor" in c.kwargs:
+                    value = _short(value, _font(size, True), c.kwargs["maxw"])
+                    mask, a, b = _info_glyph_mask(value, size, True, c.kwargs["anchor"])
+                    bounds = mask.getbbox()
+                    if bounds is None:
+                        continue
+                    lx, ly, rx, ry = bounds
+                    self.assertGreaterEqual(x+a+lx, 487 if x < 633 else 634)
+                    self.assertLessEqual(x+a+rx, 633 if x < 633 else 779)
+                    self.assertGreaterEqual(y+b+ly, 263)
+                    self.assertLess(y+b+ry, 382)
 
     def test_glyphs_are_binary_and_used_for_both_modes(self):
         from render import _info_glyph_mask, _label
