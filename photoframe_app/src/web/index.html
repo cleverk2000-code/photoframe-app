@@ -11,18 +11,23 @@
 <section id="art" hidden><p class="muted" id="artWarning" role="status"></p><article><div class="row"><h2>오늘 시간대별 선정작</h2><button type="button" class="sub" data-action="art">오늘 작품 다시 선정</button></div><p class="muted">아이 눈높이에서 편안하고 이야깃거리가 있는 작품을 고릅니다.</p><ol id="artworks" class="list"></ol></article><article><h2>오늘의 후보</h2><ol id="candidates" class="list"></ol></article></section>
 <section id="kids" hidden>
 <article class="digest-card">
-<h2>알림장·공지 요약</h2>
-<p id="kidsReviewStatus" class="digest-count"></p>
-<button type="button" class="primary" id="digestNow">요약 실행 및 반영</button>
-<p role="status" id="digestResult"></p>
-<p class="muted" id="digestHelp">보관함의 새 글과 수정된 글만 HA에서 요약합니다. 기존 GPT 요약은 유지됩니다.</p>
+<h2>내 닷 · 키즈노트 요약</h2>
+<p class="accent" id="kidsReviewStatus"></p>
+<p class="muted" id="digestLast"></p>
+<button type="button" id="digestNow" class="primary">지금 요약 요청 복사</button>
+<p class="muted">ChatGPT 앱의 닷 탭에 붙여넣고 전송하세요. 알림장 원문은 복사되지 않습니다.</p>
 <form id="digestForm" data-form="digest">
-<label class="check"><input name="digest_enabled" type="checkbox"> 매일 자동 요약</label>
-<div class="digest-controls"><label>요약 시각 (한국 시간)<input name="digest_time" type="time" required></label>
-<button type="submit" class="sub">요약 설정 저장</button></div>
-<p class="muted" id="digestSchedule" role="status"></p>
-</form></article>
-<article><h2>키즈노트 연동 및 자동 동기화</h2><p class="muted" id="syncStatus"></p><form id="kidsForm" data-form="kids"><label>알림장·공지 표시<select name="kids_summary_provider"><option value="gpt">요약 사용 (GPT 연동 + HA 자체 요약)</option><option value="local">로컬 분류만</option></select></label><label class="check"><input type="checkbox" name="sync_enabled"> 매일 ‘지금 동기화’ 자동 실행</label><div class="formgrid">
+<label class="check"><input type="checkbox" name="digest_enabled"> 매일 요약 요청</label>
+<label>요약 시각 (한국 시간)<input required type="time" name="digest_time"></label>
+<button type="submit">시각 저장 · 예약 요청 복사</button>
+</form>
+<p id="digestSchedule" class="muted"></p>
+<p id="digestResult" role="status"></p>
+<details id="digestDetails" hidden><summary>요청 문구 보기</summary>
+<textarea readonly id="digestPrompt" rows="7" aria-label="내 닷 요청 문구"></textarea>
+<button type="button" id="digestCopy">다시 복사</button></details>
+</article>
+<article><h2>키즈노트 연동 및 자동 동기화</h2><p class="muted" id="syncStatus"></p><form id="kidsForm" data-form="kids"><label>알림장·공지 요약<select name="kids_summary_provider"><option value="gpt">GPT 요약</option><option value="local">로컬 분류만</option></select></label><label class="check"><input type="checkbox" name="sync_enabled"> 매일 ‘지금 동기화’ 자동 실행</label><div class="formgrid">
 <label>동기화 시각<input required type="time" name="sync_time"></label><label>허용 범위 ±분<input required type="number" min="1" max="60" name="sync_window"></label>
 <label>동기화 버튼 엔티티<input name="sync_button" placeholder="button.키즈노트_동기화" autocomplete="off"></label><label>백업 상태 센서 엔티티<input name="sync_sensor" placeholder="sensor.키즈노트_백업_상태" autocomplete="off"></label>
 <label class="wide">보관함 경로<input name="archive" autocomplete="off"></label>

@@ -1,7 +1,7 @@
 name: PhotoFrame build and test
 on:
   push:
-    branches: [main, test-aic-image-probe-0128, release-commons-art-0129]
+    branches: [main, test-aic-image-probe-0128, release-commons-art-0129, preview-dot-handoff-0131]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -25,6 +25,58 @@ jobs:
           node --check photoframe_app/src/web/app.js
           node tests/test_art_links.js
           node tests/test_schedule_ui.js
+      - name: Check manual Dot handoff with synthetic data in Chrome
+        run: |
+          python -m pip install playwright
+          export PYTHONPATH=photoframe_app/src:tests
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright, expect
+          from main import launch,App
+          from test_kids_gpt import note
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import os
+          os.environ['PHOTOFRAME_DEV']='1'
+          with TemporaryDirectory() as tmp,sync_playwright() as pw:
+           p=Path(tmp)
+           a=App(p/'app')
+           a.cfg.update(archive=str(p/'archive'),child_map={"11":"가상아이"})
+           note(p/'archive',"children/11/reports",21,"봄 소풍 안내. 내일 모자를 준비해 주세요.",date_written="2026-12-21")
+           a.refresh_kids(a.local_now(),a.cfg)
+           s=launch(a,'127.0.0.1',0,False)
+           b=pw.chromium.launch(channel='chrome',args=['--no-sandbox'])
+           page=b.new_page(viewport={'width':360,'height':780})
+           errors=[]
+           page.on('pageerror',lambda e:errors.append(str(e)))
+           page.goto('http://127.0.0.1:'+str(s.server_port)+'/')
+           page.click('button[data-page=kids]',timeout=3000)
+           expect(page.locator('#kidsReviewStatus')).to_contain_text('대기 1건')
+           assert page.locator("input[name=digest_time]").input_value()=="19:50"
+           page.fill("input[name=digest_time]","20:24")
+           page.click("#digestForm button")
+           expect(page.locator('#digestSchedule')).to_contain_text('20:24')
+           expect(page.locator('#digestPrompt')).to_have_value(__import__('re').compile('.*20:24.*'))
+           page.reload()
+           page.click('button[data-page=kids]')
+           expect(page.locator('input[name=digest_time]')).to_have_value('20:24')
+           page.click('#digestNow')
+           expect(page.locator('#digestResult')).to_contain_text('1건')
+           expect(page.locator('#digestPrompt')).to_have_value(__import__('re').compile('지금 PhotoFrame.*'))
+           assert '소풍' not in page.locator('#digestPrompt').input_value()
+           assert not a.kids_approved
+           page.uncheck('input[name=digest_enabled]')
+           page.click('#digestForm button')
+           expect(page.locator('#digestPrompt')).to_have_value(__import__('re').compile('.*요약 예약만 중지.*'))
+           print(page.locator('#kidsReviewStatus').inner_text(),errors)
+           assert not errors
+           for width in (320,360,412,900):
+            page.set_viewport_size({'width':width,'height':790})
+            for selector in ('#digestNow','#digestForm button','input[name=digest_time]'):
+             box=page.locator(selector).bounding_box()
+             assert box and 0<=box["x"] and box["width"]+box["x"]<=width+1
+           b.close()
+           s.shutdown()
+          PY
       - run: docker build --pull -t photoframe-ha:ci-${{ github.sha }} photoframe_app
       - name: Smoke-test app image and private panel
         run: |

@@ -21,7 +21,7 @@ from commons_art import CommonsArt, media_url
 from aic_probe import probe as probe_aic
 from curation import import_bundle
 from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
-from kids_review import checked_summaries, local_label, review, concise
+from kids_review import checked_summaries, local_label, review
 
 LOG=logging.getLogger("photoframe")
 HERE=Path(__file__).parent
@@ -64,9 +64,6 @@ class App:
         persist(self.path/"panel-key.json",self.panel_key)
         self._digest_secret=hmac.digest(self.panel_key.encode("ascii"),b"PhotoFrame private digest version 1","sha256")
         self._kids_submit_key=None
-        self.digest_lock=threading.Lock()
-        self.digest_since=parse_ts(self.state.get("digest_since")) or self.local_now()
-        self.state["digest_since"]=self.digest_since.isoformat()
         self.kids_approved=load(self.path/"kids-approved.json",{})
         self.cache=load(self.path/"content.json",{})
         self.curation=load(self.path/"curation.json",{})
@@ -108,7 +105,7 @@ class App:
     def config_save(self,payload):
         with self.lock:
             c=copy.deepcopy(self.cfg); cloud=dict(self.cloud)
-            bools=("digest_enabled","dither","ai_crop","gpt_text_position","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
+            bools=("dither","ai_crop","gpt_text_position","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
             for k in bools:
                 if k in payload:
                     if not isinstance(payload[k],bool):raise ValueError("켜기/끄기 값이 잘못되었습니다.")
@@ -136,8 +133,13 @@ class App:
                 c["art_style"]=payload["art_style"]
                 if c["art_style"] not in ("white_outline","black_on_white"):raise ValueError("해설 스타일을 확인하세요.")
             if "digest_time" in payload:
-                to_time(payload["digest_time"])
-                c["digest_time"]=payload["digest_time"]
+                value=payload["digest_time"]
+                if not isinstance(value,str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",value):
+                    raise ValueError("요약 시각을 확인하세요.")
+                c["digest_time"]=value
+            if "digest_enabled" in payload:
+                if type(payload["digest_enabled"]) is not bool:raise ValueError("예약 설정을 확인하세요.")
+                c["digest_enabled"]=payload["digest_enabled"]
             if "sync_time" in payload:
                 to_time(payload["sync_time"]);c["sync_time"]=payload["sync_time"]
             for k,prefix in (("sync_button","button."),("sync_sensor","sensor."),("weather_entity","weather.")):
@@ -172,10 +174,6 @@ class App:
                 self.cache.pop("kid_check",None)
             if (c["weather_entity"],c["weather_public_seoul"])!=(self.cfg["weather_entity"],self.cfg["weather_public_seoul"]):
                 for key in ("weather_check","weather_forecast","weather"):self.cache.pop(key,None)
-            if any(self.cfg[k]!=c[k] for k in ("digest_enabled","digest_time","kids_summary_provider")):
-                self.digest_since=self.local_now()
-                self.state["digest_since"]=self.digest_since.isoformat()
-                self.state.pop("digest_retry",None)
             self.cfg=c;self.cloud=cloud
             persist(self.path/"settings.json",c);persist(self.path/"cloud.json",cloud)
             self.condition.set()
@@ -212,7 +210,6 @@ class App:
             payload.update(curation=policy["stage"],curated_once=policy["once"],
                            holidays=policy["holidays"])
             payload["info_profile"]=self.state.get("info_color_profile")
-            payload["digest_run"]={**self.state.get("digest_run",{}),"busy":self.digest_lock.locked()}
             payload["kids_digest_status"]={**self.cache.get("kids_digest_status",{})}
             payload["art_status"]={**getattr(self.source,"art_status",{})}
             payload["art_busy"]=self.work_running or "art" in self.pending
@@ -418,17 +415,11 @@ class App:
         decoded=open_sealed(self.kids_submit_key(),data["envelope"],"submit")
         with self.lock:
             if self.cfg["kids_summary_provider"]!="gpt":raise ValueError("GPT 요약이 꺼져 있습니다.")
-            return self.apply_summaries(decoded)
-
-    def apply_summaries(self,decoded,origin="gpt"):
-        with self.lock:
             latest=self.current_kids_review(self.cfg)
             accept=checked_summaries(decoded,latest)
             if accept is None:return {"status":"stale","accepted":0}
             current={row["key"]:row["digest"] for row in latest["entries"]}
             keep={key:row for key,row in self.kids_approved.items() if isinstance(row,dict) and current.get(key)==row.get("digest")}
-            if origin=="device":
-                accept={k:dict(row,origin="device") for k,row in accept.items() if k not in keep}
             merged={**keep,**accept}
             changed=merged!=self.kids_approved
             if changed:
@@ -439,64 +430,6 @@ class App:
             return {"status":"accepted" if changed else "unchanged","accepted":len(accept),
                     "revision":latest["revision"],"pending_count":len(current)-len(merged)}
 
-    def run_due_digest(self,now):
-        now=now.astimezone(KST)
-        with self.lock:
-            c=self.cfg
-            if not c["digest_enabled"] or not c["child_map"] or c["kids_summary_provider"]!="gpt":
-                return
-            due=at(now.date(),c["digest_time"],KST)
-            if now<due or self.digest_since.replace(second=0,microsecond=0)>due:return
-            # A delayed successful archive sync can bring new notes after today's check.
-            sync=self.state.get("sync",{}).get("last_success_at") if c["sync_enabled"] else None
-            key=[due.isoformat(),sync]
-            if self.state.get("digest_daily")==key:return
-            retry=self.state.get("digest_retry",{})
-            if retry.get("key")==key and (retry["count"]>=4 or now.timestamp()<retry["after"]):
-                return
-        result=self.run_digest(key)
-        if result["status"]=="unavailable":
-            with self.lock:
-                count=1+(retry.get("count",0) if retry.get("key")==key else 0)
-                self.state["digest_retry"]=dict(key=key,count=count,after=now.timestamp()+300)
-
-    def run_digest(self,daily=None):
-        if not self.digest_lock.acquire(False):return {"status":"busy"}
-        try:
-            with self.lock:
-                if self.cfg["kids_summary_provider"]!="gpt":
-                    raise ValueError("알림장 설정에서 요약 사용을 선택하고 저장해 주세요.")
-                if daily and (not self.cfg["digest_enabled"] or
-                              daily[0][11:16]!=self.cfg["digest_time"]):
-                    return {"status":"cancelled"}
-                result={"status":"unavailable","count":0}
-                try:
-                    current=self.current_kids_review(self.cfg,with_text=True)
-                    if current["status"] in ("ready","no_entries"):
-                        rows=[]
-                        for e in current["entries"]:
-                            if self.kids_approved.get(e["key"],{}).get("digest")==e["digest"]:continue
-                            line=concise(e)
-                            if line:rows.append(dict(key=e["key"],digest=e["digest"],summary=line))
-                        if rows:
-                            saved=self.apply_summaries(dict(revision=current["revision"],summaries=rows),"device")
-                            if saved["status"]!="stale":
-                                result=dict(status="partial" if saved["pending_count"] else "applied",count=saved["accepted"])
-                        else:
-                            result=dict(status="private" if self.kids_status(current)["pending_count"] else "empty",count=0)
-                        self.pending.add("kids-summary")
-                        self.condition.set()
-                except Exception as exc:
-                    LOG.warning("Kidsnote summary unavailable: %s",safe_error(exc))
-                result.update(at=self.local_now().isoformat(),automatic=bool(daily))
-                self.state["digest_run"]=result
-                if daily and result["status"]!="unavailable":
-                    self.state["digest_daily"]=daily
-                    self.state.pop("digest_retry",None)
-                return result
-        finally:
-            self.digest_lock.release()
-
     def refresh_kids(self,n,c):
         ok,children=self.guarded("kidsnote",lambda:self.source.kids(c["archive"],c["child_map"],{},False,private_panel=True))
         if not ok or not isinstance(children,list) or not c["child_map"]:return False
@@ -506,7 +439,7 @@ class App:
             self.cache["kids_digest_status"]={"status":"unavailable","ready":False}
             return False
         by_slot={row["slot"]:row for row in children}
-        accepted=on_device=0
+        accepted=0
         for entry in inspected["entries"]:
             target=by_slot.get(entry["child"])
             if target is None:continue
@@ -515,11 +448,10 @@ class App:
             elif approved.get("digest")==entry["digest"]:
                 target[entry["kind"]]=approved["summary"]
                 accepted+=1
-                on_device+=int(approved.get("origin")=="device")
             else:target[entry["kind"]]="새 내용 요약 대기"
         for child in children:child.pop("slot",None)
         self.cache.update(children=children,kid_check=n.timestamp(),kids_panel_revision=inspected["revision"])
-        self.cache["kids_digest_status"]={**self.kids_status(inspected),"approved_shown":accepted,"device_shown":on_device}
+        self.cache["kids_digest_status"]={**self.kids_status(inspected),"approved_shown":accepted}
         return True
 
     def guarded(self,name,fn):
@@ -761,11 +693,10 @@ class App:
                 if (self.cfg["art_provider"]=="gpt" and (now.hour==16 and now.minute>=35 or now.hour in (17,18))):
                     target=now+timedelta(days=1)
                     if len(self.candidate_rows(target))<18:self.request_commons(target)
-                self.run_due_digest(now)
                 self.tick(boot=first)
             except Exception as exc:LOG.warning("worker failed: %s",safe_error(exc))
             first=False
-            if not self.pending:self.condition.wait(30)
+            self.condition.wait(30)
 
 class Handler(BaseHTTPRequestHandler):
     server_version="PhotoFrame"
@@ -849,9 +780,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("오늘 또는 내일만 준비할 수 있습니다.")
                 target=self.app.local_now().astimezone(KST)+timedelta(days=int(data["target"]=="tomorrow"))
                 return self.obj({"date":target.date().isoformat(),"queued":self.app.request_commons(target)})
-            if path=="/api/kids-digest/run":
-                if data:raise ValueError("요약 요청은 빈 객체여야 합니다.")
-                return self.obj(self.app.run_digest())
+            if path=="/api/kids-digest/check":
+                if data:raise ValueError("빈 요청만 허용됩니다.")
+                with self.app.lock:
+                    status=self.app.kids_status(self.app.current_kids_review(self.app.cfg))
+                    return self.obj({k:status[k] for k in ("status","pending_count","entry_count")})
             if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))
             if path=="/api/kids-digest":
                 result=self.app.save_kids(data)
