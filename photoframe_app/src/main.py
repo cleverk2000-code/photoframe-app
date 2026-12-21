@@ -21,7 +21,9 @@ from commons_art import CommonsArt, media_url
 from aic_probe import probe as probe_aic
 from curation import import_bundle
 from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
-from kids_review import checked_summaries, local_label, review, concise
+from kids_review import checked_summaries, local_label, review
+from dot_queue import DotQueue
+from dot_relay import ensure_deploy_key, push_signal
 
 LOG=logging.getLogger("photoframe")
 HERE=Path(__file__).parent
@@ -65,6 +67,9 @@ class App:
         self._digest_secret=hmac.digest(self.panel_key.encode("ascii"),b"PhotoFrame private digest version 1","sha256")
         self._kids_submit_key=None
         self.digest_lock=threading.Lock()
+        self.dot_queue=DotQueue(self.path)
+        self.dot_relay=load(self.path/"dot-relay.json",{})
+        self.dot_worker=threading.Lock()
         self.digest_since=parse_ts(self.state.get("digest_since")) or self.local_now()
         self.state["digest_since"]=self.digest_since.isoformat()
         self.kids_approved=load(self.path/"kids-approved.json",{})
@@ -108,7 +113,7 @@ class App:
     def config_save(self,payload):
         with self.lock:
             c=copy.deepcopy(self.cfg); cloud=dict(self.cloud)
-            bools=("digest_enabled","dither","ai_crop","gpt_text_position","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
+            bools=("dot_art_enabled","digest_enabled","dither","ai_crop","gpt_text_position","sync_enabled","cloud_art","cloud_words","cloud_kids","weather_public_seoul")
             for k in bools:
                 if k in payload:
                     if not isinstance(payload[k],bool):raise ValueError("켜기/끄기 값이 잘못되었습니다.")
@@ -135,9 +140,10 @@ class App:
             if "art_style" in payload:
                 c["art_style"]=payload["art_style"]
                 if c["art_style"] not in ("white_outline","black_on_white"):raise ValueError("해설 스타일을 확인하세요.")
-            if "digest_time" in payload:
-                to_time(payload["digest_time"])
-                c["digest_time"]=payload["digest_time"]
+            for k in ("digest_time","dot_art_time"):
+                if k in payload:
+                    to_time(payload[k])
+                    c[k]=payload[k]
             if "sync_time" in payload:
                 to_time(payload["sync_time"]);c["sync_time"]=payload["sync_time"]
             for k,prefix in (("sync_button","button."),("sync_sensor","sensor."),("weather_entity","weather.")):
@@ -212,7 +218,7 @@ class App:
             payload.update(curation=policy["stage"],curated_once=policy["once"],
                            holidays=policy["holidays"])
             payload["info_profile"]=self.state.get("info_color_profile")
-            payload["digest_run"]={**self.state.get("digest_run",{}),"busy":self.digest_lock.locked()}
+            payload["dot_jobs"]=self.dot_jobs_status()
             payload["kids_digest_status"]={**self.cache.get("kids_digest_status",{})}
             payload["art_status"]={**getattr(self.source,"art_status",{})}
             payload["art_busy"]=self.work_running or "art" in self.pending
@@ -439,63 +445,79 @@ class App:
             return {"status":"accepted" if changed else "unchanged","accepted":len(accept),
                     "revision":latest["revision"],"pending_count":len(current)-len(merged)}
 
+    def dot_jobs_status(self):
+        with self.lock:
+            return {"linked":self.dot_relay.get("active") is True,
+                    "jobs":self.dot_queue.public_state(self.local_now().astimezone(KST))}
+
+    def dot_admin(self,data):
+        action=data.get("action")
+        if action=="public_key" and set(data)=={"action"}:
+            return {"public_key":ensure_deploy_key(self.path)}
+        if action=="configure" and set(data)=={"action","repository","branch"}:
+            repository,branch=data["repository"],data["branch"]
+            if (not isinstance(repository,str) or not re.fullmatch(r"[A-Za-z0-9-]+/photoframe-dot-signal",repository)
+                or branch!="photoframe-dot-wake"):
+                raise ValueError("전용 비공개 신호 저장소와 브랜치를 확인하세요.")
+            with self.lock:
+                if self.dot_relay and (self.dot_relay.get("repository"), self.dot_relay.get("branch"))!=(repository,branch):
+                    raise ValueError("이미 설정된 신호 저장소를 먼저 정리하세요.")
+                if self.dot_relay.get("active") is True:
+                    return {"status":"already_linked"}
+                self.dot_relay={"repository":repository,"branch":branch,"active":False}
+                persist(self.path/"dot-relay.json",self.dot_relay)
+            probe=self.dot_queue.enqueue("probe",self.local_now().astimezone(KST))
+            self.kick_dot_worker()
+            return probe
+        if action=="claim" and set(data)=={"action","id"}:
+            return self.dot_queue.claim(data["id"],self.local_now().astimezone(KST))
+        if action=="finish" and set(data)=={"action","id","status"}:
+            result=self.dot_queue.finish(data["id"],data["status"])
+            if result.get("kind")=="probe" and result.get("status")=="done":
+                with self.lock:
+                    self.dot_relay["active"]=True
+                    persist(self.path/"dot-relay.json",self.dot_relay)
+                self.condition.set()
+            return result
+        if action=="enqueue" and set(data)=={"action","kind"} and data["kind"] in ("kids","art"):
+            return self.request_dot(data["kind"])
+        raise ValueError("요청 형식이 올바르지 않습니다.")
+
+    def request_dot(self,kind,daily=None):
+        with self.lock:
+            if self.dot_relay.get("active") is not True:return {"status":"not_linked"}
+            provider=self.cfg["kids_summary_provider" if kind=="kids" else "art_provider"]
+            if provider!="gpt":return {"status":"disabled"}
+        row=self.dot_queue.enqueue(kind,self.local_now().astimezone(KST),daily)
+        self.kick_dot_worker()
+        return row
+
     def run_due_digest(self,now):
         now=now.astimezone(KST)
         with self.lock:
+            if self.dot_relay.get("active") is not True:return
             c=self.cfg
-            if not c["digest_enabled"] or not c["child_map"] or c["kids_summary_provider"]!="gpt":
-                return
-            due=at(now.date(),c["digest_time"],KST)
-            if now<due or self.digest_since.replace(second=0,microsecond=0)>due:return
-            # A delayed successful archive sync can bring new notes after today's check.
-            sync=self.state.get("sync",{}).get("last_success_at") if c["sync_enabled"] else None
-            key=[due.isoformat(),sync]
-            if self.state.get("digest_daily")==key:return
-            retry=self.state.get("digest_retry",{})
-            if retry.get("key")==key and (retry["count"]>=4 or now.timestamp()<retry["after"]):
-                return
-        result=self.run_digest(key)
-        if result["status"]=="unavailable":
-            with self.lock:
-                count=1+(retry.get("count",0) if retry.get("key")==key else 0)
-                self.state["digest_retry"]=dict(key=key,count=count,after=now.timestamp()+300)
+            for kind,time_key,enabled in (("kids","digest_time",c["digest_enabled"] and c["child_map"]),
+                                         ("art","dot_art_time",c["dot_art_enabled"])):
+                if not enabled:continue
+                due=at(now.date(),c[time_key],KST)
+                if not due<=now<=due+timedelta(minutes=90):continue
+                if kind=="kids" and c["sync_enabled"]:
+                    synced=parse_ts(self.state.get("sync",{}).get("last_success_at"))
+                    if not synced or synced.astimezone(KST).date()!=now.date():continue
+                self.request_dot(kind,daily=due.date().isoformat())
 
-    def run_digest(self,daily=None):
-        if not self.digest_lock.acquire(False):return {"status":"busy"}
-        try:
-            with self.lock:
-                if self.cfg["kids_summary_provider"]!="gpt":
-                    raise ValueError("알림장 설정에서 요약 사용을 선택하고 저장해 주세요.")
-                if daily and (not self.cfg["digest_enabled"] or
-                              daily[0][11:16]!=self.cfg["digest_time"]):
-                    return {"status":"cancelled"}
-                result={"status":"unavailable","count":0}
-                try:
-                    current=self.current_kids_review(self.cfg,with_text=True)
-                    if current["status"] in ("ready","no_entries"):
-                        rows=[]
-                        for e in current["entries"]:
-                            if self.kids_approved.get(e["key"],{}).get("digest")==e["digest"]:continue
-                            line=concise(e)
-                            if line:rows.append(dict(key=e["key"],digest=e["digest"],summary=line))
-                        if rows:
-                            saved=self.apply_summaries(dict(revision=current["revision"],summaries=rows),"device")
-                            if saved["status"]!="stale":
-                                result=dict(status="partial" if saved["pending_count"] else "applied",count=saved["accepted"])
-                        else:
-                            result=dict(status="private" if self.kids_status(current)["pending_count"] else "empty",count=0)
-                        self.pending.add("kids-summary")
-                        self.condition.set()
-                except Exception as exc:
-                    LOG.warning("Kidsnote summary unavailable: %s",safe_error(exc))
-                result.update(at=self.local_now().isoformat(),automatic=bool(daily))
-                self.state["digest_run"]=result
-                if daily and result["status"]!="unavailable":
-                    self.state["digest_daily"]=daily
-                    self.state.pop("digest_retry",None)
-                return result
-        finally:
-            self.digest_lock.release()
+    def kick_dot_worker(self):
+        with self.lock:
+            repo=self.dot_relay.get("repository")
+            branch=self.dot_relay.get("branch")
+        if not repo or not branch or not self.dot_worker.acquire(False):return
+        def send():
+            try:
+                while nonce:=self.dot_queue.next_signal(self.local_now().astimezone(KST)):
+                    self.dot_queue.signalled(nonce,push_signal(self.path,repo,branch,nonce))
+            finally:self.dot_worker.release()
+        threading.Thread(target=send,name="dot-signal",daemon=True).start()
 
     def refresh_kids(self,n,c):
         ok,children=self.guarded("kidsnote",lambda:self.source.kids(c["archive"],c["child_map"],{},False,private_panel=True))
@@ -762,6 +784,7 @@ class App:
                     target=now+timedelta(days=1)
                     if len(self.candidate_rows(target))<18:self.request_commons(target)
                 self.run_due_digest(now)
+                self.kick_dot_worker()
                 self.tick(boot=first)
             except Exception as exc:LOG.warning("worker failed: %s",safe_error(exc))
             first=False
@@ -826,6 +849,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows[day.isoformat()]={"pool":batch.get("pool",0),"sampled":batch.get("sampled",0),
                     "ids":[r["id"] for r in works],"images_cached":sum(self.app.commons.image(r) is not None for r in works)}
             return self.obj(rows)
+        if path=="/api/dot-jobs":return self.obj(self.app.dot_jobs_status())
         if path=="/api/kids-digest":return self.obj(self.app.kids_metadata())
         if path=="/api/preview.png":return self.png()
         fixed={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
@@ -849,9 +873,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("오늘 또는 내일만 준비할 수 있습니다.")
                 target=self.app.local_now().astimezone(KST)+timedelta(days=int(data["target"]=="tomorrow"))
                 return self.obj({"date":target.date().isoformat(),"queued":self.app.request_commons(target)})
+            if path=="/api/dot-jobs":return self.obj(self.app.dot_admin(data))
             if path=="/api/kids-digest/run":
                 if data:raise ValueError("요약 요청은 빈 객체여야 합니다.")
-                return self.obj(self.app.run_digest())
+                return self.obj(self.app.request_dot("kids"))
             if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))
             if path=="/api/kids-digest":
                 result=self.app.save_kids(data)

@@ -17,7 +17,7 @@ function init(c){
  const d=state.seeed;
  seeedOptions(d.device_id?[{id:d.device_id,name:d.device_name}]:[],d.device_id);
  fields("seeedForm",{enabled:d.enabled,consent:false,retry_create:false,key:""});
- fields("scheduleForm",c.schedule);fields("displayForm",c);fields("learnForm",c);fields("kidsForm",c);fields("digestForm",c);fields("cloudForm",c);
+ fields("scheduleForm",c.schedule);fields("displayForm",c);fields("learnForm",c);fields("kidsForm",c);fields("digestForm",c);fields("dotArtForm",c);fields("cloudForm",c);
  const mapped=Object.entries(c.child_map||{}).slice(0,2);
  fields("kidsForm",{child1id:mapped[0]?.[0]||"",child1name:mapped[0]?.[1]||"",child2id:mapped[1]?.[0]||"",child2name:mapped[1]?.[1]||""});didFill=true;
 }
@@ -92,19 +92,21 @@ function paint(){
  const labels={success:"성공",requested:"동기화 요청됨",running:"진행 중",retry_wait:"재시도 대기",waiting:"예약 대기",window_closed:"오늘 실행 창 종료",waiting_status:"백업 상태 확인 대기",cooldown:"키즈노트 서버 대기",exhausted:"시도 종료",disabled:"꺼짐"};
  $("syncStatus").textContent="마지막 성공: "+(state.sync.last_success_at?new Date(state.sync.last_success_at).toLocaleString("ko",{timeZone:"Asia/Seoul"}):"미확인")+" · "+(labels[state.sync.status]||"대기");
  const kr=state.kids_digest_status||{};
- const run=state.digest_run||{};
  const enabled=c.kids_summary_provider==="gpt";
  const shown=kr.approved_shown||0, device=kr.device_shown||0;
  $("kidsReviewStatus").textContent=!enabled?"로컬 분류만 사용 중":kr.status==="unavailable"?"보관함을 확인해 주세요":
-  "표시 "+shown+"건 · 대기 "+(kr.pending_count||0)+"건"+(device?"  (HA 요약 "+device+"건 포함)":"");
- $("digestNow").disabled=!enabled||!!run.busy||digestSending;
- $("digestNow").textContent=run.busy||digestSending?"요약 중…":"요약 실행 및 반영";
- const outcomes={applied:run.count+"건 요약 저장",partial:run.count+"건 저장 · 일부 글 확인 필요",empty:"새로 요약할 글이 없습니다",unavailable:"보관함을 확인해 주세요",private:"안전하게 요약할 내용이 없습니다"};
- const result=$("digestResult");
- result.classList.toggle("error",["private","unavailable","partial"].includes(run.status));
- if(!digestSending)result.textContent=!enabled?"아래에서 ‘요약 사용’을 선택해 저장해 주세요.":run.at?
-  (run.automatic?"자동":"수동")+" · "+new Date(run.at).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23",timeZone:"Asia/Seoul"})+" · "+(outcomes[run.status]||"확인 중"):"";
- $("digestSchedule").textContent=enabled&&c.digest_enabled?"매일 "+c.digest_time+" 실행 · 동기화가 늦어지면 완료 후 재확인":"자동 요약 꺼짐";
+  "표시 "+shown+"건 · 대기 "+(kr.pending_count||0)+"건"+(device?"  (이전 HA 요약 "+device+"건 포함)":"");
+ const relay=state.dot_jobs||{};
+ const labelsJob={queued:"요청 대기",signalled:"닷찡 응답 대기",running:"닷찡 처리 중",done:"준비 완료",no_updates:"새로 처리할 내용 없음",failed:"처리 확인 실패"};
+ const artRelay=c.art_provider==="gpt";
+ $("artLocal").hidden=artRelay;
+ for(const [kind,enabled,buttonId,statusId] of [
+  ["kids",c.kids_summary_provider==="gpt","digestNow","digestResult"],["art",artRelay,"dotArtNow","dotArtStatus"]]){
+  const row=relay.jobs?.[kind];
+  $(buttonId).disabled=!relay.linked||!enabled||submitting.has(kind)||["queued","signalled","running"].includes(row?.status);
+  $(statusId).textContent=!enabled?"닷찡 모드를 선택해 저장해 주세요.":!relay.linked?"버튼 직접 연동 미완료 · 기존 닷찡 예약은 유지됩니다.":labelsJob[row?.status]||"요청 대기";
+ }
+ $("digestSchedule").textContent=enabled&&c.digest_enabled?"매일 "+c.digest_time+" 요청 · 동기화가 늦으면 완료 후 요청":"자동 요약 꺼짐";
  $("cloudState").textContent=(c.token_set?"토큰 저장됨":"토큰 미등록")+(state.cloud_test==="success"?" · 연결 테스트 성공":state.cloud_test==="failed"?" · 연결 테스트 실패":"");
  const d=state.seeed;
  const delivered=d.last_sent?new Date(d.last_sent).toLocaleString("ko-KR",{timeZone:"Asia/Seoul"}):"";
@@ -129,21 +131,19 @@ function updatePanel(){
 }
 async function refresh(fill=false){const r=await fetch("api/state",{cache:"no-store"});if(!r.ok)throw Error("앱 상태를 읽지 못했습니다.");state=await r.json();if(fill||!didFill)init(state.settings);paint();}
 async function post(action,data){if(!state)throw Error("앱 상태를 아직 받지 못했습니다.");const r=await fetch("api/"+action,{method:"POST",headers:{"Content-Type":"application/json","X-PhotoFrame-Request":state.session},body:JSON.stringify(data)});const o=await r.json();if(!r.ok)throw Error(o.error||"요청 실패");return o;}
-let digestSending=false;
-$("digestNow").onclick=async()=>{
- if(digestSending)return;
- digestSending=true;paint();
- const result=$("digestResult");
- result.textContent="보관함에서 새 글을 확인하고 있습니다.";
+const submitting=new Set();
+async function sendDotJob(kind){
+ if(submitting.has(kind))return;
+ submitting.add(kind);paint();
  try{
-  const r=await post("kids-digest/run",{});
-  digestSending=false;
-  await refresh();
-  if(r.status==="busy")result.textContent="이미 요약 중입니다.";
-  else if(r.status==="applied")say("요약을 저장했습니다. 액자는 다음 알림장 갱신 때 바뀝니다.");
- }catch(e){result.textContent=e.message; say(e.message,true);}
- finally{digestSending=false;$("digestNow").disabled=state.settings.kids_summary_provider!=="gpt";$("digestNow").textContent="요약 실행 및 반영";}
-};
+  const r=await post("dot-jobs",{action:"enqueue",kind});
+  if(r.status==="not_linked"||r.status==="disabled")throw Error("PhotoFrame의 닷찡 연결 상태를 확인해 주세요.");
+  say("요청했습니다. 이 화면에서 처리 상태를 확인할 수 있습니다.");
+ }catch(e){say(e.message,true);}
+ finally{submitting.delete(kind);await refresh();}
+}
+$("digestNow").onclick=()=>sendDotJob("kids");
+$("dotArtNow").onclick=()=>sendDotJob("art");
 function act(button,fn){button.disabled=true;fn().catch(e=>say(e.message,true)).finally(()=>button.disabled=false);}
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>act(b,async()=>{await post("mode",{mode:b.dataset.mode});await refresh();say("설정했습니다. 패널의 다음 갱신 때 반영됩니다.");}));
 document.querySelectorAll("[data-action]").forEach(b=>b.onclick=()=>act(b,async()=>{await post(b.dataset.action,{});say("요청했습니다. 결과가 준비되면 표시됩니다.");await refresh();}));
@@ -177,6 +177,7 @@ $("reload").onclick=async e=>{
 };
 document.querySelectorAll("form").forEach(form=>form.onsubmit=(e)=>{e.preventDefault();const b=e.submitter;act(b,async()=>{
  const v=Object.fromEntries(new FormData(form));for(const k of form.querySelectorAll("input[type=checkbox]"))v[k.name]=k.checked;
+ if(form.dataset.form==="dot-art"){await post("config",v);await refresh();fields("dotArtForm",state.settings);say("명화 요청 시간을 저장했습니다.");return;}
  if(form.dataset.form==="digest"){
   try{await post("config",v);await refresh();fields("digestForm",state.settings);
    $("digestSchedule").textContent="저장 완료 · "+$("digestSchedule").textContent;
