@@ -63,3 +63,41 @@ def checked_summaries(payload,current):
 def local_label(entry):
     terms=_NOTICE if entry["kind"]=="notice" else _ACTIVITY
     return " · ".join([value for key,value in terms.items() if key in entry.get("text","")][:2])
+
+# Extract short, actionable clauses on the device. No external model or full
+# note is needed. Skip sensitive material instead of copying it to the panel.
+_SENSITIVE=re.compile(r"개인정보 제외|주민|계좌|은행|비밀|비번|인증|카드번호|\d(?:[- .]?\d){6}|질병|처방|투약|진단|약물|장애|상담|병원|발열|체온|결석|건강|알레르기|사고|상처|배변|(?:[가-힣]+[로길동] )\d+")
+_ACTION=re.compile(r"준비물|납부|신청|마감|취소|연기|변경|휴원|휴강|제출|지참|참석|보내|확인|준비|챙겨|모집|고지서")
+_DATE=re.compile(r"\d{1,2}\s*(?:월|일|시|[./]\d)|내일|오늘|까지|기한|이번 주|다음 주")
+_GREETING=re.compile(r"^(?:안녕|반갑|감사|고맙|수고|즐거운 하루|좋은 하루|사랑합니다|학부모님|어머님|아버님)|(?:어린이집|유치원|학교|학원|입니다)[.!~ ]*$")
+
+def concise(entry):
+    text=entry["text"]
+    choices=[]
+    for idx,part in enumerate(re.split(r"[\n!?。]+|(?<!\d)\.(?:\s+|$)|(?<=요)\s+(?=\S)",text)):
+        if re.search(r"\d{2,}[- ]\d{2,}|\d[\d,]*\s*원|(?:님|선생|원장)\s*[:：]",part):continue
+        if _SENSITIVE.search(part) or _REFERENCE.search(part) or _PRIVATE.search(part):continue
+        part=re.sub(r"\[아이\](?:이?는|이가|가|와|의|도|이)?", "",part)
+        part=re.sub(r"[^가-힣A-Za-z0-9 .,·/:()~%+-]"," ",part)
+        part=" ".join(part.split()).strip("-~.,: ")
+        if len(part)<3 or re.fullmatch(r"[0-9.,: ]+",part):continue
+        if _GREETING.search(part) and not (_ACTION.search(part) or _DATE.search(part) or _PRIORITY.search(part)):continue
+        if re.fullmatch(r"(?:확인|참고)\s*(?:부탁드립니다|바랍니다|해주세요|해 주세요)",part):continue
+        part=re.sub(r"(?:을|를)?\s*(?:보내드립니다|전달드립니다|안내드립니다|부탁드립니다|부탁드려요|해주시기 바랍니다|해 주시기 바랍니다)$","",part)
+        part=re.sub(r"(?:해|하여)\s*주시면\s*감사하겠습니다$","",part)
+        part=re.sub(r"^확인\s*부탁드리며[, ]*","",part).strip()
+        if len(part)<2:continue
+        score=4*bool(_ACTION.search(part))+3*bool(_DATE.search(part))+2*bool(_PRIORITY.search(part))
+        choices.append((-score,idx,part))
+    if not choices:return ""
+    best=sorted(choices)[:2]
+    if len(best)>1 and (best[1][0]==0 or best[1][2] in best[0][2]):best.pop()
+    line=" · ".join(row[2] for row in sorted(best,key=lambda row:row[1]))
+    if len(line)>26:
+        line=best[0][2]
+        if len(line)>26:
+            # Never truncate a date, negation or instruction into a different meaning.
+            label=local_label(entry)
+            topics=re.findall(r"생일잔치|체험학습|방학|방과후|현장학습|견학|체육대회|운동회|발표회|등원|하원|급식|방과 후|소풍|준비물|교재비|수강료|신청|제출|납부|휴원|행사|환경|독서|미술|체육|음악|공연|안전교육|영어|숲놀이|요리|놀이터|과학|겨울|여름|동화|놀이|블록",line)
+            line=" · ".join(dict.fromkeys(topics))[:24].strip(" ·") or label
+    return line

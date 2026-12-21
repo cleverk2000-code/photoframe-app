@@ -9,6 +9,7 @@ DEFAULT_TIMES = {"morning":"07:00","weekday_start":"09:00","weekday_end":"17:30"
                  "weekend_start":"09:00","weekend_end":"18:30","quiet":"22:00"}
 DEFAULT = {"schedule": DEFAULT_TIMES, "timezone":"Asia/Seoul", "age":7,"sr":3.2,
            "title_size":25,"description_size":14,"art_style":"white_outline","dither":True,"ai_crop":True,"gpt_text_position":True,
+           "digest_enabled":True,"digest_time":"19:50",
            "sync_enabled":False,"sync_time":"19:00","sync_window":30,"sync_button":"",
            "sync_sensor":"","weather_entity":"","weather_public_seoul":True,"archive":"/media/Kidsnote","child_map":{},
            "cloud_account":"","cloud_token":"","cloud_model":"@cf/ibm-granite/granite-4.0-h-micro",

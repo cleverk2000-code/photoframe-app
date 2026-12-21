@@ -3,3 +3,15 @@
 
 /* Today’s selected artwork titles alone are emphasized and linked. */
 .artwork-title{font-weight:750}a.artwork-title{color:var(--primary);text-decoration:underline;text-underline-offset:3px}a.artwork-title:hover{color:var(--txt)}
+
+.digest-card{max-width:100%}
+.digest-count{color:var(--mint);font-weight:650;margin:12px 0}
+#digestNow{width:100%;min-height:44px}
+#digestResult{font-size:14px;margin:12px 0 0;overflow-wrap:anywhere}
+#digestResult:empty{display:none}
+#digestForm{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}
+.digest-controls{display:grid;grid-template-columns:minmax(120px,1fr) auto;gap:12px;align-items:end;margin-top:14px}
+.digest-controls button{min-height:40px}
+#digestForm .check{font-size:15px;align-items:center}
+#digestSchedule{margin-bottom:0}
+@media(max-width:360px){.digest-controls{grid-template-columns:1fr}}
