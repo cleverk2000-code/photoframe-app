@@ -59,7 +59,8 @@ class CommonsIntake(unittest.TestCase):
         with patch.object(app,'local_now',return_value=self.now):
             app.save_curation(dict(date=target,art_date=next_day,artworks=works),True)
         staged=app.curation['stage']['artworks']
-        px=self.a.image(staged[0])
+        px=app.source.art_image(staged[0])
+        self.assertEqual(px,self.a.image(staged[0]))
         self.assertTrue(px and px.startswith(b'\xff\xd8'))
         with Image.open(io.BytesIO(render_art(px,staged[0],app.cfg))) as im:
             self.assertEqual(im.size,(800,480))

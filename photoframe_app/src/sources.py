@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from focal import subject_box
 from control import DAILY_WORD_COUNT
 from chicago import CATALOG, archive, local_image
+from commons_art import CommonsArt, media_url
 from curation_budget import CloudBudget
 
 KST = ZoneInfo('Asia/Seoul')
@@ -198,6 +199,7 @@ def merge_weather(previous, fresh, day):
 class Sources:
     def __init__(self,data_directory=None):
         self._budget=CloudBudget(data_directory)
+        self._commons=CommonsArt(data_directory or os.getenv("PHOTOFRAME_DATA_DIR","/data"))
         self._token = os.getenv('SUPERVISOR_TOKEN', '')
         self._opener = build_opener(NoRedirect)
         self._summary_cache = {}
@@ -848,6 +850,7 @@ class Sources:
 
     def _art_url(self,item):
         value=item.get('image_url','')
+        if media_url(value):return value
         if not isinstance(value,str): raise SourceError('미술관 이미지 주소가 올바르지 않습니다.')
         try: parts=urlsplit(value)
         except ValueError: raise SourceError('미술관 이미지 주소가 올바르지 않습니다.') from None
@@ -857,6 +860,10 @@ class Sources:
 
     def art_image(self,item):
         url=self._art_url(item)
+        if media_url(url):
+            data=self._commons.image(item)
+            if not data:raise SourceError('준비된 공개 작품 이미지가 없습니다.')
+            return data
         if url in self._art_ready:return self._art_ready[url]
         local=local_image(item)
         if local and (self.art_status.get('live',0)==0 or self.art_status.get('iiif') in (403,429)):

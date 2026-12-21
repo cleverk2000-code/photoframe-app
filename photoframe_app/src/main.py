@@ -582,7 +582,7 @@ class App:
             local=self.path/"art-image.bin"
             ident=str(item["id"])+":"+str(item.get("image_url",""))
             if ident!=self.cache.get("downloaded_art") or not local.is_file():
-                ok,data=self.guarded("art_image",lambda:self.commons.image(item) if media_url(item.get("image_url")) else self.source.art_image(item))
+                ok,data=self.guarded("art_image",lambda:self.source.art_image(item))
                 if not ok or not data:return False
                 # Verify original bytes before marking a new image as cached.
                 def verified_art():
