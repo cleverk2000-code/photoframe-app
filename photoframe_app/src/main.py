@@ -17,6 +17,7 @@ from seeed_membership import direct_scope
 from seeed_art_canary import apply_open_art
 from seeed_owned_auto import read_status
 from chicago import CATALOG
+from aic_probe import probe as probe_aic
 from curation import import_bundle
 from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
 from kids_review import checked_summaries, local_label, review
@@ -704,6 +705,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type()!="application/json":raise ValueError("JSON이 필요합니다.")
             data=json.loads(self.rfile.read(length));assert isinstance(data,dict)
             path=urlsplit(self.path).path
+            if path=="/api/art-candidate-probe":
+                if set(data)-{"seed"}:raise ValueError("테스트 번호만 제출할 수 있습니다.")
+                return self.obj(probe_aic(self.app.source._get,data.get("seed")))
             if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))
             if path=="/api/kids-digest":
                 result=self.app.save_kids(data)

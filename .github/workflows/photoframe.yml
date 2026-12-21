@@ -1,7 +1,7 @@
 name: PhotoFrame build and test
 on:
   push:
-    branches: [main]
+    branches: [main, test-aic-image-probe-0128]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -58,6 +58,20 @@ jobs:
               break
           else:
               raise AssertionError("App status endpoint did not start")
+
+          # This endpoint cannot mutate the panel; this container has no outbound network.
+          probe = admin + "/api/art-candidate-probe"
+          try:
+              urlopen(Request(probe, data=b'{}', headers={"Content-Type":"application/json"}), timeout=3)
+          except HTTPError as exc:
+              assert exc.code == 403
+          else:
+              raise AssertionError("Missing CSRF header was not denied")
+          with urlopen(Request(probe,data=b'{"seed":123}', headers={
+              "Content-Type":"application/json","X-PhotoFrame-Request":current["session"]}), timeout=12) as res:
+              checked=json.load(res)
+              assert checked["stop"]=="catalog_unavailable" and checked["images_attempted"]==0
+          assert state()["mode"]==current["mode"]
 
           # Do not depend on the runner's clock, art cache, network, or HA.
           force_info(current)
