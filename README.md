@@ -80,3 +80,7 @@ verified to fill the schedule, the existing embedded catalogue is the fallback.
 The authenticated curation policy reports `candidate_source`, `candidate_pool`,
 `candidates_verified` and verified `candidate_artworks` alongside `candidate_ids`.
 Wikimedia is a separate source, not a bypass of a third-party access challenge.
+
+### Dot request controls
+
+The PhotoFrame Kidsnote and art controls record jobs; they do not run an LLM or a local extractive summarizer. Existing independently configured providers and panel schedules are not changed. A linked deployment authenticates to its own private signal-only GitHub repository, with a deploy key generated in the add-on's private data directory. The signal contains a random job identifier and no source data or settings. The Dot claims that identifier over admin-only HA ingress before accessing the existing encrypted digest or public art interfaces. Unlinked deployments leave the direct controls inactive and retain the existing external schedule. Immediate art requests prepare tomorrow's set and do not force a panel refresh.
