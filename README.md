@@ -65,3 +65,18 @@ To submit, encrypt `{"revision":"...","summaries":[{"key":"...","digest":"...","
 ## Public source and private runtime data
 
 GitHub CI uses only synthetic test fixtures and public-domain artwork and produces the local app ZIP. Existing HA `/data` settings, API keys, panel keys, kid mappings, archive data, approved summaries, and cached panel images must not be committed. The old private data repository is not needed to compile this source. The CI workflow does not use or need HA, Cloudflare, Kidsnote or SenseCraft credentials. Existing installations retain their saved settings and keys when updated in place.
+
+
+### Daily artwork candidate intake (0.1.29)
+
+PhotoFrame samples the independent [Wikimedia Commons Chicago painting index](https://commons.wikimedia.org/wiki/Paintings_in_the_Art_Institute_of_Chicago).
+The date seeds a fresh sample; works from prior days are not excluded. Only
+museum-linked JPEG reproductions with public-domain or CC0 file records are
+eligible. Downloaded images are decoded, resized and cached before their IDs
+are exposed to the GPT curator. The current artwork schedule, curator provider,
+and release-on-successful-sync behavior are unchanged. If too few images are
+verified to fill the schedule, the existing embedded catalogue is the fallback.
+
+The authenticated curation policy reports `candidate_source`, `candidate_pool`,
+`candidates_verified` and verified `candidate_artworks` alongside `candidate_ids`.
+Wikimedia is a separate source, not a bypass of a third-party access challenge.

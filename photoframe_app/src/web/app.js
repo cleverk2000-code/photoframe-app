@@ -26,6 +26,7 @@ function list(id,entries,empty){const el=$(id);el.replaceChildren();for(const s 
 function artworkLink(item){
  const image=item.image_url;
  if(typeof image==="string"&&/^https:\/\/www\.artic\.edu\/iiif\/2\/[0-9a-f-]{32,36}\/full\/843,\/0\/default\.jpg$/.test(image))return image;
+ if(typeof image==="string"&&/^https:\/\/upload\.wikimedia\.org\/wikipedia\/commons\/[a-f0-9]\/[a-f0-9]{2}\/[A-Za-z0-9_()%.,~!$&'+;=:@-]+\.jpe?g$/i.test(image)&&!/%(?:2f|5c|00|25)/i.test(image))return image;
  const source=item.source_url;
  if(typeof source==="string"&&/^https:\/\/www\.artic\.edu\/artworks\/[0-9]+$/.test(source))return source;
  return null;

@@ -17,6 +17,7 @@ from seeed_membership import direct_scope
 from seeed_art_canary import apply_open_art
 from seeed_owned_auto import read_status
 from chicago import CATALOG
+from commons_art import CommonsArt, media_url
 from aic_probe import probe as probe_aic
 from curation import import_bundle
 from kids_crypto import make_private, open_sealed, public_key, public_pem, seal
@@ -50,6 +51,10 @@ class App:
         self.path=Path(path);self.path.mkdir(parents=True,exist_ok=True)
         self.lock=threading.RLock();self.condition=threading.Event()
         self.source=source or Sources(self.path)
+        self.commons=CommonsArt(self.path)
+        self.commons_thread=None
+        self.commons_attempt={}
+
         self.seeed=Seeed(self.path)
         self.cfg=copy.deepcopy(DEFAULT);self.cfg.update(load(self.path/"settings.json",{}))
         self.cloud=dict(account_id=self.cfg.pop("cloud_account",""),token=self.cfg.pop("cloud_token",""),model=self.cfg.pop("cloud_model",DEFAULT["cloud_model"]))
@@ -212,7 +217,7 @@ class App:
                 payload[key]=[{k:i.get(k) for k in ("id","title","artist","year","description_ko","description_en","reason","source_url","subject_box","title_side","caption_side","protected_boxes") if k in i} for i in payload[key]]
                 for row,item in zip(payload[key],source_rows):
                     image_url=item.get("image_url")
-                    if isinstance(image_url,str) and re.fullmatch(r"https://www\.artic\.edu/iiif/2/[0-9a-f-]{32,36}/full/843,/0/default\.jpg",image_url):
+                    if isinstance(image_url,str) and (media_url(image_url) or re.fullmatch(r"https://www\.artic\.edu/iiif/2/[0-9a-f-]{32,36}/full/843,/0/default\.jpg",image_url)):
                         row["image_url"]=image_url
             return payload
 
@@ -222,6 +227,27 @@ class App:
 
     def providers(self):
         return {"words":self.cfg["words_provider"],"art":self.cfg["art_provider"]}
+
+    def request_commons(self,target):
+        key=target.date().isoformat()
+        with self.lock:
+            if self.commons_thread and self.commons_thread.is_alive():
+                return False
+            if time.monotonic()-self.commons_attempt.get(key,-1e9)<900:
+                return False
+            self.commons_attempt.update({key:time.monotonic()})
+            self.commons_attempt={k:v for k,v in self.commons_attempt.items() if time.monotonic()-v<86400*2}
+            def refresh():
+                try:
+                    self.commons.prepare(key,self.source._get)
+                except Exception as exc:
+                    LOG.warning("commons artwork intake failed: %s",safe_error(exc))
+            self.commons_thread=threading.Thread(target=refresh,name="commons-art",daemon=True)
+            self.commons_thread.start()
+            return True
+
+    def candidate_rows(self,target):
+        return self.commons.cached(target.date()).get("rows",[])
 
     def curation_policy(self,n=None):
         now=(n or self.local_now()).astimezone(KST)
@@ -247,11 +273,18 @@ class App:
         needed=[k for k in ("words","artworks") if providers["art" if k=="artworks" else k]=="gpt" and k not in prepared]
         holidays=self.cache.get("holiday_dates",[])
         month=today[:7]
+        slots=len(slots_today(tomorrow,c["schedule"]))
+        pack=self.commons.cached(tomorrow.date())
+        rows=pack.get("rows",[])
+        ready=bool(rows and len(rows)>=slots)
         return {"session":ADMINTOKEN,"date":today,"art_date":tomorrow.date().isoformat(),
                 "age":c["age"],"sr":c["sr"],"providers":providers,
                 "request":{"due":now.hour>=17 and bool(needed),
                            "needed":needed,"prepared":sorted(prepared)},
-                "slots":len(slots_today(tomorrow,c["schedule"])),"candidate_ids":sorted(CATALOG),
+                "slots":slots,"candidate_ids":[r["id"] for r in rows] if ready else sorted(CATALOG),
+                "candidate_source":"wikimedia_commons" if ready else "embedded",
+                "candidate_pool":pack.get("pool",0),"candidates_verified":len(rows),
+                "candidate_artworks":[{k:r[k] for k in ("id","title","artist","year","image_url","source_url","commons_page","license")} for r in rows] if ready else [],
                 "sync":{"configured":configured,"status":self.state.get("sync",{}).get("status")},
                 "stage":status("stage"),"once":status("once"),
                 "holidays":{"source":KR_HOLIDAY_ENTITY,
@@ -264,7 +297,8 @@ class App:
             n=self.local_now().astimezone(KST)
             target=n+timedelta(days=1) if stage else n
             key="stage" if stage else "once"
-            row=import_bundle(payload,n,target,self.cfg["schedule"],stage=stage,providers=self.providers())
+            public_rows=self.candidate_rows(target)
+            row=import_bundle(payload,n,target,self.cfg["schedule"],stage=stage,providers=self.providers(),public_rows=public_rows)
             existing=self.curation.get(key,{})
             if existing.get("fingerprint")!=row["fingerprint"]:
                 if existing.get("date")==row["date"]:
@@ -548,7 +582,7 @@ class App:
             local=self.path/"art-image.bin"
             ident=str(item["id"])+":"+str(item.get("image_url",""))
             if ident!=self.cache.get("downloaded_art") or not local.is_file():
-                ok,data=self.guarded("art_image",lambda:self.source.art_image(item))
+                ok,data=self.guarded("art_image",lambda:self.commons.image(item) if media_url(item.get("image_url")) else self.source.art_image(item))
                 if not ok or not data:return False
                 # Verify original bytes before marking a new image as cached.
                 def verified_art():
@@ -646,7 +680,12 @@ class App:
         if self.seeed.status()["enabled"]:self.send_after=time.monotonic()+90
         while True:
             self.condition.clear()
-            try:self.tick(boot=first)
+            try:
+                now=self.local_now().astimezone(KST)
+                if (self.cfg["art_provider"]=="gpt" and (now.hour==16 and now.minute>=35 or now.hour in (17,18))):
+                    target=now+timedelta(days=1)
+                    if len(self.candidate_rows(target))<18:self.request_commons(target)
+                self.tick(boot=first)
             except Exception as exc:LOG.warning("worker failed: %s",safe_error(exc))
             first=False
             self.condition.wait(30)
@@ -690,6 +729,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self.from_ingress():return self.reject(403)
         if path=="/api/state":return self.obj(self.app.snapshot())
         if path=="/api/curation-policy":return self.obj(self.app.curation_policy())
+        if path=="/api/commons-art-preview.png":
+            now=self.app.local_now().astimezone(KST)+timedelta(days=1)
+            for row in self.app.candidate_rows(now):
+                try:
+                    raw=self.app.commons.image(row)
+                    if raw:
+                        return self.send_bytes(render_art(raw,row,self.app.cfg),"image/png")
+                except (OSError,ValueError):
+                    continue
+            return self.reject(404)
+        if path=="/api/commons-art-status":
+            now=self.app.local_now().astimezone(KST)
+            rows={}
+            for delta in (0,1):
+                day=(now+timedelta(days=delta)).date()
+                batch=self.app.commons.cached(day)
+                works=batch.get("rows",[])
+                rows[day.isoformat()]={"pool":batch.get("pool",0),"sampled":batch.get("sampled",0),
+                    "ids":[r["id"] for r in works],"images_cached":sum(self.app.commons.image(r) is not None for r in works)}
+            return self.obj(rows)
         if path=="/api/kids-digest":return self.obj(self.app.kids_metadata())
         if path=="/api/preview.png":return self.png()
         fixed={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/style.css":("style.css","text/css")}
@@ -708,6 +767,11 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/api/art-candidate-probe":
                 if set(data)-{"seed"}:raise ValueError("테스트 번호만 제출할 수 있습니다.")
                 return self.obj(probe_aic(self.app.source._get,data.get("seed")))
+            if path=="/api/commons-art-prepare":
+                if set(data)!={"target"} or data["target"] not in ("today","tomorrow"):
+                    raise ValueError("오늘 또는 내일만 준비할 수 있습니다.")
+                target=self.app.local_now().astimezone(KST)+timedelta(days=int(data["target"]=="tomorrow"))
+                return self.obj({"date":target.date().isoformat(),"queued":self.app.request_commons(target)})
             if path=="/api/kids-digest/export":return self.obj(self.app.kids_export(data))
             if path=="/api/kids-digest":
                 result=self.app.save_kids(data)

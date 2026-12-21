@@ -4,6 +4,7 @@ import json
 import re
 
 from chicago import CATALOG, archive
+from commons_art import media_url
 from control import DAILY_WORD_COUNT, slots_today
 from focal import subject_box
 from sources import Sources
@@ -34,11 +35,12 @@ def decode_words(data):
     return words
 
 
-def decode_art(data,target,schedule):
+def decode_art(data,target,schedule,public_rows=()):
     count=len(slots_today(target,schedule))
-    if not isinstance(data,list) or not count<=len(data)<=len(CATALOG):
-        raise ValueError("실제 시간대를 채울 서로 다른 내장 작품이 필요합니다.")
+    if not isinstance(data,list) or not count<=len(data)<=max(len(CATALOG),len(public_rows)):
+        raise ValueError("실제 시간대를 채울 서로 다른 공개 작품이 필요합니다.")
     known={x['id']:x for x in archive(target.date(), Sources()._art_item)}
+    known.update({r["id"]:r for r in public_rows if media_url(r.get("image_url"))})
     works=[]
     seen=set()
     for item in data:
@@ -47,7 +49,7 @@ def decode_art(data,target,schedule):
             raise ValueError("허용된 명화 ID와 한영 설명을 확인하세요.")
         ident=item["id"]
         if not isinstance(ident,str) or ident not in known or ident in seen:
-            raise ValueError("내장된 시카고 미술관 작품만 한 번씩 넣을 수 있습니다.")
+            raise ValueError("허용된 시카고 미술관 작품만 한 번씩 넣을 수 있습니다.")
         seen.add(ident)
         work=dict(known[ident],description_ko=brief(item["description_ko"],230),
                   description_en=brief(item["description_en"],270),reason="GPT 선정 · 시카고 미술관")
@@ -72,7 +74,7 @@ def decode_art(data,target,schedule):
     return works,count
 
 
-def import_bundle(payload,today,target,schedule,*,stage=False,providers=None):
+def import_bundle(payload,today,target,schedule,*,stage=False,providers=None,public_rows=()):
     allowed={"date","words","artworks"}|({"art_date"} if stage else set())
     if not isinstance(payload,dict) or set(payload)-allowed or payload.get("date")!=today.date().isoformat():
         raise ValueError("한국 시간 오늘 날짜와 허용된 입력만 사용할 수 있습니다.")
@@ -88,7 +90,7 @@ def import_bundle(payload,today,target,schedule,*,stage=False,providers=None):
         fields["words"]=decode_words(payload["words"])
     if "artworks" in payload:
         if stage and providers["art"]!="gpt":raise ValueError("명화 GPT 선정을 켜야 합니다.")
-        fields["artworks"],fields["slots"]=decode_art(payload["artworks"],target,schedule)
+        fields["artworks"],fields["slots"]=decode_art(payload["artworks"],target,schedule,public_rows)
     fields.update(date=today.date().isoformat(),art_date=target.date().isoformat())
     stamp=json.dumps(fields,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()
     fields["fingerprint"]=hashlib.sha256(stamp).hexdigest()
