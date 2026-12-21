@@ -77,6 +77,20 @@ class CommonsIntake(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.a.cached('../other')
 
+    def test_rate_limit_stops_requests_and_respects_retry_after(self):
+        attempts=[]
+        def fake(url,**kw):
+            attempts.append(url)
+            if media_url(url):
+                kw['diagnostic'].update(http_status=429,retry_after='600')
+                raise RuntimeError('429')
+            return self.getter(url,**kw)
+        first=self.a.prepare('2026-12-22',fake,delay=lambda _:None)
+        self.assertEqual(first.get('reason'),'rate_paused')
+        self.assertEqual(len(attempts),3)
+        self.a.prepare('2026-12-23',fake,delay=lambda _:None)
+        self.assertEqual(len(attempts),3)
+
     def test_fallback_is_explicit_when_unavailable(self):
         app=App(self.tmp.name)
         cur=app.curation_policy(self.now)

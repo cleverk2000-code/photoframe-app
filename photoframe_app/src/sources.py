@@ -204,9 +204,9 @@ class Sources:
         self.art_status = {}
         self._art_ready = {}
 
-    def _get(self, url, *, token='', payload=None, cap=2000000, timeout=9, raw=False, diagnostic=None):
+    def _get(self, url, *, token='', payload=None, cap=2000000, timeout=9, raw=False, diagnostic=None, user_agent='PhotoFrame-HA/1.0'):
         try:
-            headers = {'User-Agent': 'PhotoFrame-HA/1.0'}
+            headers = {'User-Agent': user_agent}
             if token: headers['Authorization'] = 'Bearer ' + token
             if payload is not None: headers['Content-Type'] = 'application/json'
             request = Request(url, data=None if payload is None else json.dumps(payload).encode(), headers=headers)
@@ -223,6 +223,8 @@ class Sources:
             if diagnostic is not None:
                 if isinstance(exc,HTTPError):
                     diagnostic['http_status']=error.status
+                    retry=exc.headers.get('Retry-After','') if exc.headers else ''
+                    if retry: diagnostic['retry_after']=retry[:80]
                     diagnostic['category']='http_error'
                     try:
                         body=exc.read(32769)

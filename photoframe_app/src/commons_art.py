@@ -1,6 +1,7 @@
 """Verified, independently published public-domain Chicago artwork copies."""
 from datetime import date, timedelta
 from hashlib import sha256
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from io import BytesIO
 import json
@@ -19,6 +20,11 @@ WANTED = 18
 MAX_SCAN = 56
 MAX_IMAGE = 6_500_000
 MAX_PIXELS = 16_000_000
+AGENT = 'PhotoFrame-HA/0.1.29 (https://github.com/cleverk2000-code/photoframe-app)'
+
+
+class RatePause(RuntimeError):
+    pass
 
 
 def media_url(value, *, strip_query=False):
@@ -170,11 +176,27 @@ class CommonsArt:
         if len(current.get('rows',[]))>=WANTED:
             return current
         self.path.mkdir(parents=True,exist_ok=True)
+        if self._json('rate.json',{}).get('until',0)>time.time():
+            return dict(current,reason='rate_paused')
+        def request(url,**kw):
+            diagnostic={}
+            try:
+                return get(url,diagnostic=diagnostic,user_agent=AGENT,**kw)
+            except (OSError,RuntimeError) as error:
+                if diagnostic.get('http_status')==429 or getattr(error,'status',None)==429:
+                    retry=diagnostic.get('retry_after','')
+                    try:
+                        wait=int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp()-time.time()
+                    except (TypeError,ValueError,OverflowError):
+                        wait=900
+                    write_atomic(self.path/'rate.json',json.dumps(dict(until=time.time()+max(60,wait))).encode())
+                    raise RatePause() from None
+                raise
         index=self._json('index.json',{})
         catalog=index.get('rows',[])
         if not catalog or time.time()-index.get('at',0)>86400*5:
             try:
-                raw=get(INDEX,raw=True,cap=6_000_000,timeout=12)
+                raw=request(INDEX,raw=True,cap=6_000_000,timeout=12)
                 parser=Rows()
                 parser.feed(raw.decode('utf-8'))
                 if len(parser.rows)<40:
@@ -190,14 +212,18 @@ class CommonsArt:
         ready={row['id']:row for row in current.get('rows',[]) if self.image(row)}
         started=time.monotonic()
         sampled=0
+        limited=False
         for offset in range(0,min(MAX_SCAN,len(candidates)),14):
             group=[row for row in candidates[offset:offset+14] if row['id'] not in ready]
             if not group:
                 continue
             try:
-                out=get(info_url(group),timeout=10,cap=900_000)
+                out=request(info_url(group),timeout=10,cap=900_000)
                 files={page.get('title'):page['imageinfo'][0] for page in out.get('query',{}).get('pages',[])
                        if page.get('imagerepository')=='local' and page.get('imageinfo')}
+            except RatePause:
+                limited=True
+                break
             except (RuntimeError,OSError,ValueError,AttributeError,KeyError,TypeError):
                 break
             sampled+=len(group)
@@ -207,19 +233,23 @@ class CommonsArt:
                     continue
                 try:
                     if not self.image(candidate):
-                        delay(.35)
-                        raw=get(candidate['image_url'],raw=True,cap=MAX_IMAGE,timeout=6)
+                        delay(1.5)
+                        raw=request(candidate['image_url'],raw=True,cap=MAX_IMAGE,timeout=6)
                         write_atomic(self._img(candidate['image_url']),encode_jpeg(raw))
                     ready[row['id']]=candidate
+                except RatePause:
+                    limited=True
+                    break
                 except (RuntimeError,OSError,ValueError,Image.DecompressionBombError):
                     pass
                 if len(ready)>=WANTED or time.monotonic()-started>155:
                     break
-            if len(ready)>=WANTED or time.monotonic()-started>155:
+            if limited or len(ready)>=WANTED or time.monotonic()-started>155:
                 break
             delay(.5)
         result=dict(source='commons',pool=len(candidates),sampled=sampled,rows=list(ready.values()))
-        if len(ready)>=len(current.get('rows',[])) and ready:
+        if limited:result['reason']='rate_paused'
+        if len(ready)>=len(current.get('rows',[])) and (ready or limited):
             write_atomic(self.path/(key+'.json'),json.dumps(result,ensure_ascii=False).encode())
         if len(ready)>=WANTED:
             cutoff=(date.fromisoformat(key)-timedelta(days=7)).isoformat()
